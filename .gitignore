@@ -1,0 +1,14 @@
+# Keil 编译产物（每次编译重新生成，不入库）
+MDK-ARM/Output/
+MDK-ARM/Listings/
+MDK-ARM/*.log
+
+# Keil 个人界面配置
+*.uvguix*
+*.scvd
+JLinkLog.txt
+JLinkSettings.ini
+
+# 系统垃圾
+Thumbs.db
+.DS_Store

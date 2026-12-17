@@ -1,0 +1,112 @@
+/**
+ * @file    app_config.h
+ * @brief   电赛 H 题平衡车 · 全局可调参数（所有要"上车实测调"的量都集中在这里）
+ * @note    改参数只改这一个文件，不用翻代码。带【实测】标注的必须到车上实测后填入。
+ */
+#ifndef __APP_CONFIG_H
+#define __APP_CONFIG_H
+
+#include <stdint.h>
+
+/* ===================== 控制周期（沿用实验室成熟配置，别轻易改） ===================== */
+#define CTRL_TIMEBASE_MS      1     // 定时器时基 1ms（TIM6 更新中断；TIM4 已改作 PWMB 载波）
+#define CTRL_ANGLE_DIV        10    // 姿态解算+角度环分频：每 10ms 一次（100Hz）
+#define CTRL_SPEED_DIV        50    // 速度环+传感器采样+状态机分频：每 50ms 一次（20Hz）
+#define CTRL_TRACK_DIV       100    // 循迹环分频：每 100ms 一次（10Hz）
+                                    //   外环必须慢于内环：100:20:10 = 5:1:2 的级差
+                                    //   循迹与速度同跑 20Hz 会让速度环的动态漏进循迹环，两个环打架
+#define ANGLE_DT              0.01f // 角度环积分时间（秒）= 10ms
+#define SPEED_DT              0.05f // 速度环积分时间（秒）= 50ms
+#define TRACK_DT              0.10f // 循迹环时间（秒）= 100ms（Ki 非 0 时按此折算增益）
+
+/* ===================== 姿态解算（互补滤波）===================== */
+#define GYRO_LSB_PER_DPS      (32768.0f / 2000.0f)  // 陀螺仪 ±2000°/s 量程的刻度
+#define COMPLEMENT_ALPHA      0.01f   // 互补滤波系数：越大越信加速度计，越小越信陀螺仪
+#define GYRO_Y_OFFSET         0       // 【实测】陀螺仪 Y 轴零漂（原始值），静止时读 GY 填入
+#define ANGLE_CENTER_OFFSET   0.4f    // 【实测】机械中心角（度）：12-14 车自寻平衡点 A≈+0.4，offset 0.8-0.4=0.4
+#define FALL_ANGLE_LIMIT      50.0f   // 倒地保护角度（度），超过则停机
+
+/* ===================== 电机 / 编码器（25GA370，按你实物填）===================== */
+#define ENC_LINES             13.0f   // 【实测】编码器线数（电机尾部磁铁一圈的脉冲基数）
+#define ENC_QUAD              4.0f    // 编码器 4 倍频
+#define MOTOR_REDUCTION       20.0f   // 【实测】减速箱减速比（看电机型号后缀/问客服）
+// 输出轴一圈的编码器计次 = ENC_LINES × ENC_QUAD × MOTOR_REDUCTION
+#define ENC_COUNT_PER_REV     (ENC_LINES * ENC_QUAD * MOTOR_REDUCTION)
+
+/* ===================== 车身几何 ===================== */
+#define WHEEL_DIAMETER_MM     65.0f   // 【实测】轮径（mm），决定里程换算
+#define TRACK_WIDTH_MM        164.0f  // 轮距（mm）——已实测 164
+#define WHEEL_CIRC_MM         (3.1415926f * WHEEL_DIAMETER_MM)
+
+/* ===================== 平衡环（角度环 PID）===================== */
+/* 初值参考实验室 F103 版，到车上再调；OutOffset 用于克服电机死区 */
+#define ANGLE_KP              8.0f   // 2026-12-14 落地首试：立得住但大倾斜救不回（输出打满），5→8
+#define ANGLE_KI              0.0f    // 先关积分：角度环用 PD + OutOffset 补死区即可
+                                      //   开积分会在"车身前倾/后仰一点点"时慢慢累积，表现为
+                                      //   车一点点加速跑掉；确需消静差再给 0.02~0.05
+#define ANGLE_KD              7.0f   // 2026-12-14 出现概率性发散振荡，6.5→7.0 加阻尼储备
+#define ANGLE_OUT_MAX         100.0f
+#define ANGLE_OUT_MIN        (-100.0f)
+#define ANGLE_OUT_OFFSET      3.0f    // 【实测】死区补偿：2/2.5 均发散，3 稳定（仅原地小抖），定稿
+#define ANGLE_INT_MAX         600.0f
+#define ANGLE_INT_MIN        (-600.0f)
+
+/* ===================== 速度环 PID ===================== */
+#define SPEED_KP              2.0f   // 2026-12-14 概率性发散：速度环再软（2.5→2.0）换稳定裕度
+#define SPEED_KI              0.05f  // 0.08→0.05：积分是泵振的能量源，压低
+#define SPEED_KD              0.0f
+#define SPEED_OUT_MAX         20.0f   // 输出限幅（→ 角度环目标，限制最大前倾角）
+#define SPEED_OUT_MIN        (-20.0f)
+#define SPEED_INT_MAX         150.0f
+#define SPEED_INT_MIN        (-150.0f)
+
+/* ===================== 转向/循迹环（差速）===================== */
+/* 用循迹偏差算差速；这里是"循迹纠偏"的小增益环 */
+#define TRACK_KP              0.0f    // 2026-12-17 平衡阶段关闭：残留偏差导致 DifPWM 污染（两轮转速不一致）
+                                    // ⚠️ 调循迹时恢复 4.0 再整定！
+#define TRACK_KI              0.0f    // 位置环不加积分：弯道上会滞后 + 出弯超调
+                                      //   且本环已降到 10Hz，积分一旦加上，同样的 Ki 效果是
+                                      //   原来 20Hz 时的一半，改频率必须重新整定
+#define TRACK_KD              0.0f
+#define TRACK_OUT_MAX         50.0f   // 差速修正量限幅
+#define TRACK_OUT_MIN        (-50.0f)
+#define TRACK_INT_MAX         20.0f
+#define TRACK_INT_MIN        (-20.0f)
+
+/* 差速方向：control.c 里 AvePWM 取了负号（对齐电机极性），DifPWM 是独立一路，
+   两者符号不一定同向。上车低速试：若循迹越纠越偏（往黑线外侧跑），把这里改成 -1 */
+#define TRACK_DIFF_SIGN       (+1)
+
+/* ===================== PWM 输出 ===================== */
+#define PWM_MAX               100     // 对应 CubeMX 里 ARR=100，占空比 0~100
+#define PWM_MIN              (-100)
+
+/* ===================== 保守调试开关（上车第一阶段） ===================== */
+/* MOTOR_OUTPUT_ENABLE = 0：电机完全不出力，只跑传感器/编码器/显示。
+   用于接线确认、编码器方向与极性核对，推车时不可能乱转。
+   0 → 确认 V、L、R 都正常后再改 1，才允许出 PWM。 */
+#define MOTOR_OUTPUT_ENABLE   1   // 2026-12-08 编码器/零偏已标定，开电机做方向验证（限幅 10%）
+/* 出 PWM 时的硬限幅（占空比 %）：正式跑车再改回 PWM_MAX */
+#define PWM_LIMIT_TEST        70  // 2026-12-14 50 限幅下大倾斜救不回，提到 70 增加恢复力矩
+
+/* ===================== 循迹（五路灰度）===================== */
+/* 5 路加权求偏差：左负右正（或按你模块实际方向调符号） */
+#define TRACK_W0             (-2.0f)  // 最左一路权重
+#define TRACK_W1             (-1.0f)
+#define TRACK_W2              0.0f
+#define TRACK_W3              1.0f
+#define TRACK_W4              2.0f    // 最右一路权重
+#define TRACK_BLACK_LEVEL     1       // 【实测】压黑线时的逻辑电平（数字版）或阈值判断
+#define LINE_WIDTH_MM         18.0f   // 赛道黑线宽 1.8cm
+
+/* ===================== 顶点 / 路口判定（三条件"与"）===================== */
+#define VERTEX_CROSS_MIN      4       // 十字路口特征：≥4 路同时压黑线
+#define VERTEX_DIST_TOL_MM    60.0f   // 里程容差：距理论顶点里程在 ±60mm 内才算
+#define VERTEX_YAW_TOL_DEG    45.0f   // 航向容差（度），陀螺仪 Z 积分里程/角度校核
+
+/* ===================== 电池电压检测 ===================== */
+#define BAT_DIV_RATIO         (10.0f / (47.0f + 10.0f))  // 分压比 R6/(R5+R6)
+#define BAT_LOW_VOLT          9.6f    // 低压报警阈值（3S 锂电，单节 3.2V 就要回充电）
+#define BAT_FULL_VOLT         12.6f
+
+#endif /* __APP_CONFIG_H */
