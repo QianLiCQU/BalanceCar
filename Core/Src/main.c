@@ -279,13 +279,22 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 }
 
 /** USART2 单字节接收：遇 ']' 收齐一帧 */
+/** 指令帧合法字符白名单：字母/数字/ , + - . _ */
+static uint8_t BT_CharOK(uint8_t c)
+{
+  if (c >= 'a' && c <= 'z') { return 1; }
+  if (c >= 'A' && c <= 'Z') { return 1; }
+  if (c >= '0' && c <= '9') { return 1; }
+  if (c == ',' || c == '+' || c == '-' || c == '.' || c == '_') { return 1; }
+  return 0;
+}
+
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
   if (huart->Instance == USART2)
   {
-    /* 帧同步：只收 [ ... ] 之间的内容。
-       听到 '[' 才重新开始记录——此前缓冲区里的乱码/残句一律作废，
-       避免"第一条指令冲垃圾、第二条才生效"（2026-12-17 实测现象）。 */
+    /* 帧同步：只收 [ ... ] 之间的内容，帧内出现白名单外字符（乱码）整帧作废。
+       听到 '[' 才重新开始记录——此前缓冲区里的乱码/残句一律作废。 */
     if (btRxByte == '[')
     {
       btRxCnt = 0;
@@ -300,9 +309,16 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
       }
       btRxCnt = 0;
     }
-    else if (btRxCnt > 0 && btRxCnt < sizeof(btRxBuf) - 1)
+    else if (btRxCnt > 0)                   /* 帧内字符 */
     {
-      btRxBuf[btRxCnt++] = (char)btRxByte;
+      if (BT_CharOK(btRxByte) && btRxCnt < sizeof(btRxBuf) - 1)
+      {
+        btRxBuf[btRxCnt++] = (char)btRxByte;
+      }
+      else
+      {
+        btRxCnt = 0;                        /* 乱码或超长：整帧丢弃 */
+      }
     }
     HAL_UART_Receive_IT(&huart2, &btRxByte, 1);
   }

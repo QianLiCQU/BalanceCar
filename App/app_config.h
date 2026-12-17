@@ -52,13 +52,14 @@
 #define ANGLE_INT_MIN        (-600.0f)
 
 /* ===================== 速度环 PID ===================== */
-#define SPEED_KP              2.0f   // 2026-12-14 概率性发散：速度环再软（2.5→2.0）换稳定裕度
-#define SPEED_KI              0.05f  // 0.08→0.05：积分是泵振的能量源，压低
+#define SPEED_KP              3.0f   // 2026-12-17 物理建模重构：Kp 提供初始倾角（误差1转/s→3°）
+#define SPEED_KI              0.02f  // 0.05→0.02：积分只负责补偿巡航摩擦，压低防饱和猛冲
 #define SPEED_KD              0.0f
-#define SPEED_OUT_MAX         20.0f   // 输出限幅（→ 角度环目标，限制最大前倾角）
-#define SPEED_OUT_MIN        (-20.0f)
-#define SPEED_INT_MAX         150.0f
-#define SPEED_INT_MIN        (-150.0f)
+#define SPEED_OUT_MAX         4.0f   // 2026-12-17 物理限幅：倾角上限4°（a=g·tan4°≈0.69m/s²），摔不了
+#define SPEED_OUT_MIN        (-4.0f)
+#define SPEED_INT_MAX         100.0f // 0.02×100=2°，积分最多再贡献2°，与限幅匹配
+#define SPEED_INT_MIN        (-100.0f)
+#define SPEED_TARGET_RAMP     0.05f  // 目标速度斜坡：每50ms最多变化0.05转/s（=1转/s²加速度指令）
 
 /* ===================== 转向/循迹环（差速）===================== */
 /* 用循迹偏差算差速；这里是"循迹纠偏"的小增益环 */

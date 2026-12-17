@@ -26,6 +26,7 @@ float LeftSpeed = 0, RightSpeed = 0, AveSpeed = 0, DifSpeed = 0;
 int16_t LeftPWM = 0, RightPWM = 0, AvePWM = 0, DifPWM = 0;
 
 static int16_t s_steerPWM = 0;    /* 遥控转向差速偏移（蓝牙下发），叠加在循迹差速上 */
+static float   s_speedCmd = 0;    /* 遥控速度指令（蓝牙下发），经斜坡后给速度环 */
 int16_t LeftDeltaDbg = 0, RightDeltaDbg = 0;   /* 屏幕显示：本周期编码器原始脉冲 */
 float Odometer = 0;
 
@@ -105,12 +106,13 @@ float Control_GetZeroTrim(void)
     return s_angleZeroTrim;
 }
 
-/** 遥控：设定速度目标（转/秒），正=前进 负=后退，自动限幅 ±3 */
+/** 遥控：设定速度指令（转/秒），正=前进 负=后退，自动限幅 ±3。
+ *  写入 s_speedCmd，由速度环每拍斜坡逼近，指令不直接突变速度环目标 */
 void Control_SetSpeedTarget(float t)
 {
     if (t >  3.0f) { t =  3.0f; }
     if (t < -3.0f) { t = -3.0f; }
-    SpeedPID.Target = t;
+    s_speedCmd = t;
 }
 
 /** 遥控：设定转向差速偏移（PWM 量），正/负=左右，自动限幅 ±40 */
@@ -125,6 +127,7 @@ void Control_SetSteer(int16_t d)
  *  （否则行驶中累积的 ErrorInt 残留会让角度目标停在几度的前倾上） */
 void Control_StopMove(void)
 {
+    s_speedCmd = 0.0f;
     SpeedPID.Target = 0.0f;
     SpeedPID.ErrorInt = 0.0f;
     SpeedPID.Error0 = SpeedPID.Error1 = 0.0f;
@@ -231,6 +234,7 @@ void Control_Start(void)
     PID_Init(&AnglePID);  PID_Init(&SpeedPID);  PID_Init(&TrackPID);
     Odometer = 0;  Yaw = 0;  VertexCount = 0;  FallFlag = 0;
     lastVertexOdometer = -10000.0f;
+    s_speedCmd = 0.0f;  s_steerPWM = 0;     /* 遥控指令也清零，防上次残留 */
     RunFlag = 1;  CarState = CAR_RUN;
     Motor_Standby(1);                 // 使能 TB6612
 }
@@ -375,6 +379,19 @@ void Control_Loop(void)
 
         if (RunFlag)
         {
+            /* 目标速度斜坡：每拍最多向指令靠拢 SPEED_TARGET_RAMP（=1转/s²），
+               物理上限制"油门变化率"，防指令突变引起的冲击 */
+            if (SpeedPID.Target < s_speedCmd)
+            {
+                SpeedPID.Target += SPEED_TARGET_RAMP;
+                if (SpeedPID.Target > s_speedCmd) { SpeedPID.Target = s_speedCmd; }
+            }
+            else if (SpeedPID.Target > s_speedCmd)
+            {
+                SpeedPID.Target -= SPEED_TARGET_RAMP;
+                if (SpeedPID.Target < s_speedCmd) { SpeedPID.Target = s_speedCmd; }
+            }
+
             /* 速度环 → 角度目标（串级） */
             SpeedPID.Actual = AveSpeed;
             PID_Update(&SpeedPID);
