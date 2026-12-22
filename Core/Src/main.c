@@ -293,8 +293,9 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
   if (huart->Instance == USART2)
   {
-    /* 帧同步：只收 [ ... ] 之间的内容，帧内出现白名单外字符（乱码）整帧作废。
-       听到 '[' 才重新开始记录——此前缓冲区里的乱码/残句一律作废。 */
+    /* 宽松帧收集：白名单字符一律收（不要求必须以 '[' 开头——
+       串口空闲后第一个字节易丢，'[' 丢了整条指令照样能解析），
+       乱码字符清空重来，']' 结束一帧。 */
     if (btRxByte == '[')
     {
       btRxCnt = 0;
@@ -302,23 +303,23 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
     }
     else if (btRxByte == ']')
     {
-      if (btRxCnt > 0)                      /* 只有见过 '[' 才算一帧 */
+      if (btRxCnt > 0)
       {
         btRxBuf[btRxCnt] = '\0';
         btRxFlag = 1;
       }
       btRxCnt = 0;
     }
-    else if (btRxCnt > 0)                   /* 帧内字符 */
+    else if (BT_CharOK(btRxByte))
     {
-      if (BT_CharOK(btRxByte) && btRxCnt < sizeof(btRxBuf) - 1)
+      if (btRxCnt < sizeof(btRxBuf) - 1)
       {
         btRxBuf[btRxCnt++] = (char)btRxByte;
       }
-      else
-      {
-        btRxCnt = 0;                        /* 乱码或超长：整帧丢弃 */
-      }
+    }
+    else
+    {
+      btRxCnt = 0;                            /* 乱码：清空重来 */
     }
     HAL_UART_Receive_IT(&huart2, &btRxByte, 1);
   }
@@ -338,20 +339,46 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 }
 
 /* =============================== 辅助函数 =============================== */
-/** 蓝牙调参解析：[slider,AngleKp,5.2] */
+/** 蓝牙回显：指令执行后回发 OK，手机端可直接确认收到 */
+static void BT_Ack(const char *msg)
+{
+  HAL_UART_Transmit(&huart2, (uint8_t *)msg, (uint16_t)strlen(msg), 50);
+}
+
+/** 蓝牙指令解析：关键词检索式（容忍帧首 '[' 丢失），执行后回显。
+ *  支持：[go,±速度] / [turn,±差速] / [stop] / [slider,名字,值] / [task,编号] */
 static void BT_Parse(char *pkt)
 {
-  char *tag  = strtok(pkt, ",");
-  char *name;
-  char *val;
-  float v;
+  char *p;
+  char  ack[40];
 
-  if (tag == NULL) { return; }
-
-  if (strcmp(tag, "[slider") == 0)
+  if ((p = strstr(pkt, "go,")) != NULL)
   {
-    name = strtok(NULL, ",");
-    val  = strtok(NULL, "]");
+    /* [go,+1.5] 前进 1.5 转/秒；负值后退 */
+    float v = (float)atof(p + 3);
+    Control_SetSpeedTarget(v);
+    snprintf(ack, sizeof(ack), "OK go %+0.2f\r\n", (double)v);
+    BT_Ack(ack);
+  }
+  else if ((p = strstr(pkt, "turn,")) != NULL)
+  {
+    /* [turn,+20] 转向差速偏移，正/负=左右；[turn,0] 回正 */
+    int d = atoi(p + 5);
+    Control_SetSteer((int16_t)d);
+    snprintf(ack, sizeof(ack), "OK turn %d\r\n", d);
+    BT_Ack(ack);
+  }
+  else if (strstr(pkt, "stop") != NULL)
+  {
+    Control_StopMove();
+    BT_Ack("OK stop\r\n");
+  }
+  else if ((p = strstr(pkt, "slider,")) != NULL)
+  {
+    /* [slider,AngleKp,5.2] */
+    char *name = strtok(p + 7, ",");
+    char *val  = strtok(NULL, "]");
+    float v;
     if (name == NULL || val == NULL) { return; }
     v = (float)atof(val);
 
@@ -363,27 +390,15 @@ static void BT_Parse(char *pkt)
     else if (!strcmp(name, "SpeedKd"))  { SpeedPID.Kd = v; }
     else if (!strcmp(name, "TrackKp"))  { TrackPID.Kp = v; }
     else if (!strcmp(name, "Offset"))   { AnglePID.OutOffset = v; }
+
+    snprintf(ack, sizeof(ack), "OK %s %0.2f\r\n", name, (double)v);
+    BT_Ack(ack);
   }
-  else if (strcmp(tag, "[task") == 0)
+  else if ((p = strstr(pkt, "task,")) != NULL)
   {
-    val = strtok(NULL, "]");
-    if (val != NULL) { TaskID = (uint8_t)atoi(val); }
-  }
-  else if (strcmp(tag, "[go") == 0)
-  {
-    /* [go,+1.5] 前进 1.5 转/秒；负值后退 */
-    val = strtok(NULL, "]");
-    if (val != NULL) { Control_SetSpeedTarget((float)atof(val)); }
-  }
-  else if (strcmp(tag, "[turn") == 0)
-  {
-    /* [turn,+20] 转向差速偏移，正/负=左右；[turn,0] 回正 */
-    val = strtok(NULL, "]");
-    if (val != NULL) { Control_SetSteer((int16_t)atoi(val)); }
-  }
-  else if (strcmp(tag, "[stop") == 0)
-  {
-    Control_StopMove();
+    TaskID = (uint8_t)atoi(p + 5);
+    snprintf(ack, sizeof(ack), "OK task %d\r\n", (int)TaskID);
+    BT_Ack(ack);
   }
 }
 
