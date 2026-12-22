@@ -91,7 +91,7 @@ static void I2C_Diag(void)
     OLED_ShowString(0, 32, s2);
     OLED_ShowString(0, 48, (!n1 && !n2) ? "BOTH NONE" : "found");
     OLED_Update();
-    HAL_Delay(4000);
+    HAL_Delay(800);            /* 2026-12-22 4000→800ms：开机等待从8秒缩到1.6秒 */
   }
 }
 

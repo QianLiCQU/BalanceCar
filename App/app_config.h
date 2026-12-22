@@ -52,8 +52,8 @@
 #define ANGLE_INT_MIN        (-600.0f)
 
 /* ===================== 速度环 PID ===================== */
-#define SPEED_KP              2.0f   // 2026-12-22 3→2：软化速度环增加阻尼（治扰动后持续摆动）
-#define SPEED_KI              0.0f   // 2026-12-22 积分清零：积分是振荡燃料，纯P速度环防极限环/加速栽倒
+#define SPEED_KP              4.0f   // 2026-12-22 2→4：纯P保持，增益加大——拉回扰动后的持续滑行（v1.5因增益小拉不回来）
+#define SPEED_KI              0.0f   // 保持0：积分是振荡燃料，纯P速度环防极限环/加速栽倒
 #define SPEED_KD              0.0f
 #define SPEED_OUT_MAX         6.0f   // 2026-12-22 4→6：提升抗推恢复力（a=g·tan6°≈1.03m/s²），Ki 已压低不会猛冲
 #define SPEED_OUT_MIN        (-6.0f)
