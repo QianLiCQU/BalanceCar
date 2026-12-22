@@ -398,6 +398,23 @@ void Control_Loop(void)
             /* 速度环 → 角度目标（串级） */
             SpeedPID.Actual = AveSpeed;
             PID_Update(&SpeedPID);
+
+            /* v2.0 超速分段刹车：速度误差超过死区（SPEED_BRAKE_DB）后，
+               在普通比例之上追加一份大力道，误差越大刹车越狠；
+               静止/小扰动时误差不超死区，完全不插手——
+               站立手感不受高增益影响（v1.6/v1.7 整体加增益站着抖的教训）。
+               刹车方式 = 请求更大的后仰角，由平衡环执行，本身不超 6° 上限 */
+            {
+                float e  = SpeedPID.Error0;
+                float ae = fabsf(e);
+                if (ae > SPEED_BRAKE_DB)
+                {
+                    float extra = (ae - SPEED_BRAKE_DB) * SPEED_BRAKE_KP;
+                    SpeedPID.Out += (e > 0) ? extra : -extra;
+                    if (SpeedPID.Out > SpeedPID.OutMax) SpeedPID.Out = SpeedPID.OutMax;
+                    if (SpeedPID.Out < SpeedPID.OutMin) SpeedPID.Out = SpeedPID.OutMin;
+                }
+            }
             AnglePID.Target = SpeedPID.Out;
 
             /* 灰度采样只放在主循环（OLED 刷新处约 25~40ms 一次，足够覆盖 18mm 十字）。
