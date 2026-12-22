@@ -317,10 +317,8 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
         btRxBuf[btRxCnt++] = (char)btRxByte;
       }
     }
-    else
-    {
-      btRxCnt = 0;                            /* 乱码：清空重来 */
-    }
+    /* 乱码字节：直接跳过（2026-12-22 由"整帧丢弃"改为"忽略"——
+       电机噪声打坏一个字节不再杀掉整条指令，strstr 解析容忍帧内杂音） */
     HAL_UART_Receive_IT(&huart2, &btRxByte, 1);
   }
 }

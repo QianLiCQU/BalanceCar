@@ -52,8 +52,8 @@
 #define ANGLE_INT_MIN        (-600.0f)
 
 /* ===================== 速度环 PID ===================== */
-#define SPEED_KP              3.0f   // 2026-12-17 物理建模重构：Kp 提供初始倾角（误差1转/s→3°）
-#define SPEED_KI              0.02f  // 0.05→0.02：积分只负责补偿巡航摩擦，压低防饱和猛冲
+#define SPEED_KP              2.0f   // 2026-12-22 3→2：软化速度环增加阻尼（治扰动后持续摆动）
+#define SPEED_KI              0.0f   // 2026-12-22 积分清零：积分是振荡燃料，纯P速度环防极限环/加速栽倒
 #define SPEED_KD              0.0f
 #define SPEED_OUT_MAX         6.0f   // 2026-12-22 4→6：提升抗推恢复力（a=g·tan6°≈1.03m/s²），Ki 已压低不会猛冲
 #define SPEED_OUT_MIN        (-6.0f)
