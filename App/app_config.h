@@ -52,14 +52,14 @@
 #define ANGLE_INT_MIN        (-600.0f)
 
 /* ===================== 速度环 PID ===================== */
-#define SPEED_KP              2.0f   // 2026-12-22 v1.8：回到v1.5站得最稳的2（3站着就抖）
-#define SPEED_KI              0.1f   // v1.8：泄漏积分拉回漂移——0.1×20=2°最多贡献2°，且每拍漏10%攒不出振荡
+#define SPEED_KP              2.0f   // v1.9：回到v1.5定稿值（站立最稳）
+#define SPEED_KI              0.0f   // v1.9：泄漏积分实验否决（v1.8仍振荡+单边漂移）——根因指向卡滞轮机械不对称，积分清零
 #define SPEED_KD              0.0f
 #define SPEED_OUT_MAX         6.0f   // 2026-12-22 4→6：提升抗推恢复力（a=g·tan6°≈1.03m/s²），Ki 已压低不会猛冲
 #define SPEED_OUT_MIN        (-6.0f)
 #define SPEED_INT_MAX         20.0f  // v1.8：配合泄漏积分收紧（Ki0.1×20=2°上限）
 #define SPEED_INT_MIN        (-20.0f)
-#define SPEED_INT_LEAK        0.9f   // 积分泄漏系数：每50ms漏10%（时间常数约0.5秒）
+#define SPEED_INT_LEAK        0.9f   // 积分泄漏系数（Ki=0时不起作用，保留待用）
 #define SPEED_TARGET_RAMP     0.05f  // 目标速度斜坡：每50ms最多变化0.05转/s（=1转/s²加速度指令）
 
 /* ===================== 转向/循迹环（差速）===================== */
