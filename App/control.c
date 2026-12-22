@@ -215,14 +215,17 @@ void Control_Init(void)
     AnglePID.OutMax = ANGLE_OUT_MAX;  AnglePID.OutMin = ANGLE_OUT_MIN;
     AnglePID.OutOffset = ANGLE_OUT_OFFSET;
     AnglePID.ErrorIntMax = ANGLE_INT_MAX;  AnglePID.ErrorIntMin = ANGLE_INT_MIN;
+    AnglePID.IntLeak = 1.0f;              /* 平衡环不用积分，泄漏无影响，置1 */
 
     SpeedPID.Kp = SPEED_KP;  SpeedPID.Ki = SPEED_KI;  SpeedPID.Kd = SPEED_KD;
     SpeedPID.OutMax = SPEED_OUT_MAX;  SpeedPID.OutMin = SPEED_OUT_MIN;  SpeedPID.OutOffset = 0;
     SpeedPID.ErrorIntMax = SPEED_INT_MAX;  SpeedPID.ErrorIntMin = SPEED_INT_MIN;
+    SpeedPID.IntLeak = SPEED_INT_LEAK;    /* v1.8：泄漏积分，拉回漂移但攒不出振荡 */
 
     TrackPID.Kp = TRACK_KP;  TrackPID.Ki = TRACK_KI;  TrackPID.Kd = TRACK_KD;
     TrackPID.OutMax = TRACK_OUT_MAX;  TrackPID.OutMin = TRACK_OUT_MIN;  TrackPID.OutOffset = 0;
     TrackPID.ErrorIntMax = TRACK_INT_MAX;  TrackPID.ErrorIntMin = TRACK_INT_MIN;
+    TrackPID.IntLeak = 1.0f;              /* 循迹环保持普通积分 */
 
     PID_Init(&AnglePID);  PID_Init(&SpeedPID);  PID_Init(&TrackPID);
     Control_LoadZero();               /* 恢复上次示教的角度零点（若有） */

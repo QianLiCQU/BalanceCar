@@ -23,10 +23,10 @@ void PID_Update(PID_t *p)
     p->Error1 = p->Error0;
     p->Error0 = p->Target - p->Actual;
 
-    /* 积分（仅 Ki≠0 时累加，便于调试；否则清零防积分爆炸） */
+    /* 积分（仅 Ki≠0 时累加；IntLeak<1 时为泄漏积分，每拍漏掉一部分防振荡） */
     if (p->Ki != 0)
     {
-        p->ErrorInt += p->Error0;
+        p->ErrorInt = p->ErrorInt * p->IntLeak + p->Error0;
         if (p->ErrorInt > p->ErrorIntMax) p->ErrorInt = p->ErrorIntMax;
         if (p->ErrorInt < p->ErrorIntMin) p->ErrorInt = p->ErrorIntMin;
     }

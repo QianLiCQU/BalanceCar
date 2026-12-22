@@ -18,6 +18,8 @@ typedef struct
     float OutOffset;    // 输出偏移（克服电机死区，角度环用）
     float ErrorIntMax;  // 积分限幅
     float ErrorIntMin;
+    float IntLeak;      // 积分泄漏系数(0~1)：1=普通积分；<1 时每拍自动漏掉一部分，
+                        // 防积分攒出持续振荡（速度环用，2026-12-22 v1.8 新增）
 
     /* 状态（运行时自动维护，初始化/启停时清零） */
     float Target;       // 目标值
