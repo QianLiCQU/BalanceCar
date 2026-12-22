@@ -403,10 +403,15 @@ void Control_Loop(void)
                在普通比例之上追加一份大力道，误差越大刹车越狠；
                静止/小扰动时误差不超死区，完全不插手——
                站立手感不受高增益影响（v1.6/v1.7 整体加增益站着抖的教训）。
-               刹车方式 = 请求更大的后仰角，由平衡环执行，本身不超 6° 上限 */
+               刹车方式 = 请求更大的后仰角，由平衡环执行，本身不超 6° 上限。
+               v2.1：刹车改用"平滑速度"判定（指数平均），滤掉编码器毛刺——
+               毛刺只闪一拍，真被推是持续快，站立抽搐因此消除 */
             {
-                float e  = SpeedPID.Error0;
-                float ae = fabsf(e);
+                static float s_speedFilt = 0.0f;
+                float e, ae;
+                s_speedFilt = s_speedFilt * 0.6f + AveSpeed * 0.4f;  /* 平滑速度 */
+                e  = SpeedPID.Target - s_speedFilt;
+                ae = fabsf(e);
                 if (ae > SPEED_BRAKE_DB)
                 {
                     float extra = (ae - SPEED_BRAKE_DB) * SPEED_BRAKE_KP;

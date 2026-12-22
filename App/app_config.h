@@ -61,7 +61,7 @@
 #define SPEED_INT_MIN        (-20.0f)
 #define SPEED_INT_LEAK        0.9f   // 积分泄漏系数（Ki=0时不起作用，保留待用）
 #define SPEED_BRAKE_DB        0.3f   // v2.0 分段刹车死区：速度误差≤0.3转/s 时刹车不插手（站立区安静）
-#define SPEED_BRAKE_KP        4.0f   // v2.0 死区外追加增益：误差1转/s时追加2.8°后仰，配合限幅6°
+#define SPEED_BRAKE_KP        3.0f   // v2.1 4→3：配合平滑判定，点头更柔和
 #define SPEED_TARGET_RAMP     0.05f  // 目标速度斜坡：每50ms最多变化0.05转/s（=1转/s²加速度指令）
 
 /* ===================== 转向/循迹环（差速）===================== */
