@@ -55,8 +55,8 @@
 #define SPEED_KP              3.0f   // 2026-12-17 物理建模重构：Kp 提供初始倾角（误差1转/s→3°）
 #define SPEED_KI              0.02f  // 0.05→0.02：积分只负责补偿巡航摩擦，压低防饱和猛冲
 #define SPEED_KD              0.0f
-#define SPEED_OUT_MAX         4.0f   // 2026-12-17 物理限幅：倾角上限4°（a=g·tan4°≈0.69m/s²），摔不了
-#define SPEED_OUT_MIN        (-4.0f)
+#define SPEED_OUT_MAX         6.0f   // 2026-12-22 4→6：提升抗推恢复力（a=g·tan6°≈1.03m/s²），Ki 已压低不会猛冲
+#define SPEED_OUT_MIN        (-6.0f)
 #define SPEED_INT_MAX         100.0f // 0.02×100=2°，积分最多再贡献2°，与限幅匹配
 #define SPEED_INT_MIN        (-100.0f)
 #define SPEED_TARGET_RAMP     0.05f  // 目标速度斜坡：每50ms最多变化0.05转/s（=1转/s²加速度指令）
