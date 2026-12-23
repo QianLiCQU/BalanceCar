@@ -189,6 +189,12 @@ static uint8_t TaskVertexTarget(uint8_t task)
 static uint16_t vertexBeepTimer = 0;
 static float    lastVertexOdometer = -10000.0f;
 
+/* v2.4 速度平滑值（刹车判定用）+ 前进起步助推状态 */
+static float    s_speedFilt = 0.0f;
+static uint8_t  s_startKick = 0;          /* 1=正在起步助推 */
+static uint16_t s_startKickTicks = 0;
+static float    s_speedCmdLast = 0.0f;
+
 /* 顶点声光：蜂鸣器响 + 顶点灯亮（引脚宏名需与 CubeMX 里给 BUZ/LED2 起的 Label 一致） */
 static void Vertex_Notify(void)
 {
@@ -238,6 +244,7 @@ void Control_Start(void)
     PID_Init(&AnglePID);  PID_Init(&SpeedPID);  PID_Init(&TrackPID);
     Odometer = 0;  Yaw = 0;  VertexCount = 0;  FallFlag = 0;
     lastVertexOdometer = -10000.0f;
+    s_speedFilt = 0.0f;  s_startKick = 0;  s_startKickTicks = 0;  s_speedCmdLast = 0.0f;
     s_speedCmd = 0.0f;  s_steerPWM = 0;     /* 遥控指令也清零，防上次残留 */
     RunFlag = 1;  CarState = CAR_RUN;
     Motor_Standby(1);                 // 使能 TB6612
@@ -246,6 +253,7 @@ void Control_Start(void)
 void Control_Stop(void)
 {
     RunFlag = 0;  CarState = CAR_IDLE;
+    s_speedFilt = 0.0f;  s_startKick = 0;  s_startKickTicks = 0;  s_speedCmdLast = 0.0f;
     Motor_SetPWM(1, 0);  Motor_SetPWM(2, 0);
     Motor_Standby(0);                 // 关断 TB6612
 }
@@ -409,7 +417,6 @@ void Control_Loop(void)
                v2.1：刹车改用"平滑速度"判定（指数平均），滤掉编码器毛刺——
                毛刺只闪一拍，真被推是持续快，站立抽搐因此消除 */
             {
-                static float s_speedFilt = 0.0f;
                 float e, ae;
                 s_speedFilt = s_speedFilt * 0.6f + AveSpeed * 0.4f;  /* 平滑速度 */
                 e  = SpeedPID.Target - s_speedFilt;
@@ -420,6 +427,31 @@ void Control_Loop(void)
                     SpeedPID.Out += (e > 0) ? extra : -extra;
                     if (SpeedPID.Out > SpeedPID.OutMax) SpeedPID.Out = SpeedPID.OutMax;
                     if (SpeedPID.Out < SpeedPID.OutMin) SpeedPID.Out = SpeedPID.OutMin;
+                }
+            }
+
+            /* v2.4 前进起步助推：收到 go（0→正指令）时开始，静摩擦卡住起步时
+               额外多给一份前倾角；平滑速度起来或超时即撤掉。只加在前进方向，
+               站立（s_speedCmd=0）和匀速阶段都不参与 */
+            if (s_speedCmdLast <= 0.05f && s_speedCmd > 0.05f)
+            {
+                s_startKick = 1;  s_startKickTicks = 0;
+            }
+            if (s_speedCmd <= 0.05f) { s_startKick = 0; }
+            s_speedCmdLast = s_speedCmd;
+
+            if (s_startKick)
+            {
+                if (s_speedFilt >= SPEED_START_KICK_DONE ||
+                    s_startKickTicks >= SPEED_START_KICK_TIMEOUT)
+                {
+                    s_startKick = 0;               /* 已起起来/超时：撤助推 */
+                }
+                else
+                {
+                    SpeedPID.Out += SPEED_START_KICK_DEG;
+                    if (SpeedPID.Out > SpeedPID.OutMax) { SpeedPID.Out = SpeedPID.OutMax; }
+                    s_startKickTicks++;
                 }
             }
             AnglePID.Target = SpeedPID.Out;
