@@ -7,7 +7,7 @@
 
 #include <stdint.h>
 
-extern uint8_t TrackSensor[5];   // 5 路状态（1=压黑线 0=离线），从左到右 0~4
+extern volatile uint8_t TrackSensor[5];   // 5 路状态（1=压黑线 0=离线），从左到右 0~4。v2.2：主循环写/中断读，加 volatile
 extern uint16_t TrackAnalog[5];  // 5 路模拟值 0~1023（越大越黑）
 extern uint8_t TrackBuf[10];     // 最近一次读到的 10 个原始字节（调试用）
 extern uint8_t TrackDigital;     // 0x1A 数字状态原始字节（bit0~4，0=压黑线）

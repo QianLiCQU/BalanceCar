@@ -77,6 +77,6 @@ void MX_USART_Init(void)
   if (HAL_UART_Init(&huart2) != HAL_OK) { Error_Handler(); }
 
   /* 蓝牙接收中断：优先级 2（低于 TIM6 的 0） */
-  HAL_NVIC_SetPriority(USART2_IRQn, 2, 0);
+  HAL_NVIC_SetPriority(USART2_IRQn, 0, 0);   /* v2.2: 2→0，蓝牙字节随到随收，不被控制中断挡住 */
   HAL_NVIC_EnableIRQ(USART2_IRQn);
 }

@@ -182,6 +182,6 @@ void MX_TIM_Init(void)
   MX_TIM6_Init();
 
   /* TIM6 更新中断：优先级 0（最高），1ms 一次 */
-  HAL_NVIC_SetPriority(TIM6_DAC_IRQn, 0, 0);
+  HAL_NVIC_SetPriority(TIM6_DAC_IRQn, 1, 0);   /* v2.2: 0→1，让 USART2/SysTick 能抢占（蓝牙不丢字节、HAL 超时生效） */
   HAL_NVIC_EnableIRQ(TIM6_DAC_IRQn);
 }

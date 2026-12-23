@@ -29,12 +29,22 @@ void MPU6050_Init(void)
     MPU_Write(REG_ACCEL_CONFIG, 0x00);  // 加速度 ±2g
 }
 
+/* v2.2：上一次成功读到的原始值。I2C 读失败（掉线/超时）时沿用它，
+   不再把未初始化的 buf 垃圾送进姿态解算 */
+static int16_t s_last[6] = {0};
+
 void MPU6050_GetData(int16_t *AX, int16_t *AY, int16_t *AZ,
                      int16_t *GX, int16_t *GY, int16_t *GZ)
 {
     uint8_t buf[14];
-    HAL_I2C_Mem_Read(&hi2c1, MPU_ADDR, REG_ACCEL_XOUT,
-                     I2C_MEMADD_SIZE_8BIT, buf, 14, 5);   // 超时 5ms，别拖垮 10ms 环
+
+    if (HAL_I2C_Mem_Read(&hi2c1, MPU_ADDR, REG_ACCEL_XOUT,
+                         I2C_MEMADD_SIZE_8BIT, buf, 14, 5) != HAL_OK)
+    {
+        *AX = s_last[0];  *AY = s_last[1];  *AZ = s_last[2];
+        *GX = s_last[3];  *GY = s_last[4];  *GZ = s_last[5];
+        return;
+    }
 
     *AX = (int16_t)((buf[0]  << 8) | buf[1]);
     *AY = (int16_t)((buf[2]  << 8) | buf[3]);
@@ -42,4 +52,7 @@ void MPU6050_GetData(int16_t *AX, int16_t *AY, int16_t *AZ,
     *GX = (int16_t)((buf[8]  << 8) | buf[9]);
     *GY = (int16_t)((buf[10] << 8) | buf[11]);
     *GZ = (int16_t)((buf[12] << 8) | buf[13]);
+
+    s_last[0] = *AX;  s_last[1] = *AY;  s_last[2] = *AZ;
+    s_last[3] = *GX;  s_last[4] = *GY;  s_last[5] = *GZ;
 }

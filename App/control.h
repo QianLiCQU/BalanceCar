@@ -8,9 +8,9 @@
 #include "pid.h"
 #include <stdint.h>
 
-/* 运行状态 */
-extern uint8_t  RunFlag;        // 1=PID运行 0=停止
-extern uint8_t  FallFlag;       // 1=倒地
+/* 运行状态（v2.2：中断/主循环共享，加 volatile） */
+extern volatile uint8_t  RunFlag;        // 1=PID运行 0=停止
+extern volatile uint8_t  FallFlag;       // 1=倒地
 
 /* 姿态 */
 extern float Angle;             // 互补滤波后的俯仰角（度）
@@ -44,9 +44,9 @@ typedef enum
     CAR_VERTEX,     // 到达顶点（声光提示瞬间）
     CAR_DONE,       // 任务完成，停车
 } CarState_e;
-extern CarState_e CarState;
-extern uint8_t    TaskID;        // 当前任务 1~4
-extern uint8_t    VertexCount;   // 已过的顶点数
+extern volatile CarState_e CarState;
+extern volatile uint8_t    TaskID;        // 当前任务 1~4
+extern volatile uint8_t    VertexCount;   // 已过的顶点数
 
 void Control_Init(void);        // 上电初始化（给 PID 装初值）
 void Control_GyroCalibrate(void); // 陀螺仪零偏自动标定（调用期间车必须静止，约 1 秒）

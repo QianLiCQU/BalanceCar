@@ -18,23 +18,24 @@
 #include <math.h>
 
 /* ---------------- 全局变量定义 ---------------- */
-uint8_t  RunFlag = 0;
-uint8_t  FallFlag = 0;
+/* v2.2：中断(Control_Loop)与主循环共享的变量加 volatile，防编译器缓存旧值 */
+volatile uint8_t  RunFlag = 0;
+volatile uint8_t  FallFlag = 0;
 
 float Angle = 0, AngleAcc = 0, Yaw = 0;
 float LeftSpeed = 0, RightSpeed = 0, AveSpeed = 0, DifSpeed = 0;
 int16_t LeftPWM = 0, RightPWM = 0, AvePWM = 0, DifPWM = 0;
 
-static int16_t s_steerPWM = 0;    /* 遥控转向差速偏移（蓝牙下发），叠加在循迹差速上 */
-static float   s_speedCmd = 0;    /* 遥控速度指令（蓝牙下发），经斜坡后给速度环 */
+static volatile int16_t s_steerPWM = 0;    /* 遥控转向差速偏移（蓝牙下发），叠加在循迹差速上 */
+static volatile float   s_speedCmd = 0;    /* 遥控速度指令（蓝牙下发），经斜坡后给速度环 */
 int16_t LeftDeltaDbg = 0, RightDeltaDbg = 0;   /* 屏幕显示：本周期编码器原始脉冲 */
 float Odometer = 0;
 
 PID_t AnglePID, SpeedPID, TrackPID;
 
-CarState_e CarState = CAR_IDLE;
-uint8_t    TaskID = 1;
-uint8_t    VertexCount = 0;
+volatile CarState_e CarState = CAR_IDLE;
+volatile uint8_t    TaskID = 1;
+volatile uint8_t    VertexCount = 0;
 
 /* ---------------- 本地参数 ---------------- */
 #define GYRO_Z_OFFSET     0         // 【实测】陀螺仪 Z 轴零漂（Yaw 用），静止时读 GZ 填入
@@ -356,9 +357,10 @@ void Control_Loop(void)
         cntAngle = 0;
         Angle_Update();
 
-        /* 倒地保护 */
+        /* 倒地保护：v2.2 改走 Control_Stop()——同时关 TB6612 的 STBY、置状态待命
+           （原来只清 RunFlag，驱动器还使能着、CarState 还停在 CAR_RUN） */
         if (Angle > FALL_ANGLE_LIMIT || Angle < -FALL_ANGLE_LIMIT)
-        { FallFlag = 1; RunFlag = 0; }
+        { FallFlag = 1; Control_Stop(); }
 
         if (RunFlag)
         {

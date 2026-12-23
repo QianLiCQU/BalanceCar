@@ -33,7 +33,7 @@ extern I2C_HandleTypeDef hi2c2;
 #define TRACK_REG_DIGITAL 0x1A           // 五路数字状态
 #define TRACK_BLACK_TH   600             // 数字寄存器读不到时，用模拟值自己判黑的阈值
 
-uint8_t TrackSensor[5] = {0};
+volatile uint8_t TrackSensor[5] = {0};
 uint16_t TrackAnalog[5] = {0};           // 五路模拟值 0~1023（越大越黑）
 uint8_t TrackBuf[10] = {0};              // 最近一次读到的 10 个原始字节
 uint8_t TrackDigital = 0;                // 0x1A 数字状态原始字节

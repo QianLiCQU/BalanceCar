@@ -33,72 +33,39 @@
 
 /* ------------------------- 私有变量 ------------------------- */
 static uint8_t  oledDiv  = 0;
-static char     btRxBuf[64];
-static uint8_t  btRxFlag = 0;
-static uint8_t  btRxByte = 0;
-static uint16_t btRxCnt  = 0;
 static uint16_t batDiv   = 0;
 static float    batVolt  = 12.0f;
+
+/* ------------------------- 蓝牙接收环形缓冲（v2.2） -------------------------
+   USART2 中断只负责把字节塞进环形缓冲；主循环 BT_Poll() 取字节、切帧、解析。
+   v2.2 重做原因：之前"指令要发很多次"——①错误回调里把没收完的半条指令清掉了
+   （电机噪声触发一次 ORE，整帧就没了）②帧只在收到 ']' 时才提交，']' 被噪声
+   打掉同样整帧丢 ③主循环忙（OLED刷屏/BT_Ack 阻塞发回显）期间无缓冲 ④TIM6
+   控制中断优先级比 USART2 高，最长可挡 1~2ms，9600 波特下会丢字节。
+   现在：环形缓冲 + 空闲超时成帧 + 错误回调不清帧 + UART 中断最高优先级。 */
+#define BT_RING_SIZE    64
+#define BT_IDLE_FLUSH_MS 30     /* 字节流静止 30ms 视为一帧结束（']'丢了也能解析） */
+
+static volatile uint8_t  btRing[BT_RING_SIZE];
+static volatile uint8_t  btRingHead = 0;
+static volatile uint8_t  btRingTail = 0;
+static volatile uint32_t btLastRxTick = 0;
+static uint8_t           btRxByte = 0;
 
 /* ------------------------- 私有函数声明 ------------------------- */
 static void    SystemClock_Config(void);
 static void    BT_Parse(char *pkt);
-static void    I2C_Diag(void);
-
-/* ===================== 临时诊断：I2C 总线扫描 ===================== */
-/* 上电后自动扫描 I2C1 / I2C2 上所有 7 位地址，400kHz 一遍、100kHz 一遍，
-   结果打在 OLED 上各停 4 秒，之后正常进主循环。           */
-static void I2C_Diag(void)
-{
-  uint8_t a, n1, n2;
-  char s1[28], s2[28], tmp[8];
-  uint8_t pass;
-
-  for (pass = 0; pass < 2; pass++)
-  {
-    if (pass == 1)
-    {   /* 降到 100kHz 再扫一次，用于判断上拉电阻是否够 */
-      HAL_I2C_DeInit(&hi2c1);  hi2c1.Init.ClockSpeed = 100000;  HAL_I2C_Init(&hi2c1);
-      HAL_I2C_DeInit(&hi2c2);  hi2c2.Init.ClockSpeed = 100000;  HAL_I2C_Init(&hi2c2);
-    }
-
-    n1 = 0;  n2 = 0;
-    strcpy(s1, "I2C1:");
-    strcpy(s2, "I2C2:");
-
-    for (a = 1; a < 127; a++)
-    {
-      if (HAL_I2C_IsDeviceReady(&hi2c1, (uint16_t)(a << 1), 1, 2) == HAL_OK)
-      {
-        sprintf(tmp, " %02X", a);  strcat(s1, tmp);
-        if (++n1 >= 4) break;
-      }
-    }
-    for (a = 1; a < 127; a++)
-    {
-      if (HAL_I2C_IsDeviceReady(&hi2c2, (uint16_t)(a << 1), 1, 2) == HAL_OK)
-      {
-        sprintf(tmp, " %02X", a);  strcat(s2, tmp);
-        if (++n2 >= 4) break;
-      }
-    }
-    if (!n1) strcat(s1, " none");
-    if (!n2) strcat(s2, " none");
-
-    OLED_Clear();
-    OLED_ShowString(0,  0, pass ? "100k scan" : "400k scan");
-    OLED_ShowString(0, 16, s1);
-    OLED_ShowString(0, 32, s2);
-    OLED_ShowString(0, 48, (!n1 && !n2) ? "BOTH NONE" : "found");
-    OLED_Update();
-    HAL_Delay(800);            /* 2026-12-22 4000→800ms：开机等待从8秒缩到1.6秒 */
-  }
-}
+static void    BT_Poll(void);
 
 /* =============================== main =============================== */
 int main(void)
 {
   HAL_Init();
+
+  /* v2.2：SysTick 提到最高优先级（0）。HAL 的 I2C 超时靠 HAL_GetTick() 计时，
+     原来 SysTick=15 比 TIM6(0) 低 → 在控制中断里读 MPU 若总线卡死，超时永远
+     不触发、整机冻结。现在 SysTick 能打断 TIM6，超时正常生效。 */
+  HAL_NVIC_SetPriority(SysTick_IRQn, 0, 0);
 
   SystemClock_Config();          /* HSE 8MHz → PLL → 168MHz */
 
@@ -123,8 +90,10 @@ int main(void)
   MX_USART_Init();
 
   /* 应用层初始化 */
-  OLED_Init();                   /* SSD1306 软件 I2C（提前，供 I2C 自检显示） */
-  I2C_Diag();                    /* 临时诊断：I2C 总线扫描 */
+  OLED_Init();                   /* SSD1306 软件 I2C */
+  /* v2.2：已删除开机 I2C 扫描 I2C_Diag()——当初为排查上拉电阻而写，
+     两台设备早已确认；它还会把 I2C1 留在 100kHz（MPU 读 4 倍慢）。
+     删掉后 I2C1 按设计 400kHz 运行，开机也快约 1.6 秒。 */
 
   Motor_Init();                  /* PWMA/PWMB 启动（TIM1_CH3 / TIM4_CH2） */
   Encoder_Init();                /* TIM2 / TIM3 编码器模式 */
@@ -224,12 +193,8 @@ int main(void)
     /* ---- 运行指示灯 ---- */
     HAL_GPIO_WritePin(LED1_GPIO_Port, LED1_Pin, RunFlag ? GPIO_PIN_SET : GPIO_PIN_RESET);
 
-    /* ---- 蓝牙调参包 ---- */
-    if (btRxFlag)
-    {
-      BT_Parse(btRxBuf);
-      btRxFlag = 0;
-    }
+    /* ---- 蓝牙指令：取字节→切帧→解析（环形缓冲 + 空闲超时成帧）---- */
+    BT_Poll();
   }
 }
 
@@ -293,37 +258,20 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
   if (huart->Instance == USART2)
   {
-    /* 宽松帧收集：白名单字符一律收（不要求必须以 '[' 开头——
-       串口空闲后第一个字节易丢，'[' 丢了整条指令照样能解析），
-       乱码字符清空重来，']' 结束一帧。 */
-    if (btRxByte == '[')
+    /* v2.2：只把字节塞进环形缓冲（满了丢新字节，64 字节远不会满） */
+    uint8_t next = (uint8_t)((btRingHead + 1) % BT_RING_SIZE);
+    if (next != btRingTail)
     {
-      btRxCnt = 0;
-      btRxBuf[btRxCnt++] = (char)btRxByte;
+      btRing[btRingHead] = btRxByte;
+      btRingHead = next;
     }
-    else if (btRxByte == ']')
-    {
-      if (btRxCnt > 0)
-      {
-        btRxBuf[btRxCnt] = '\0';
-        btRxFlag = 1;
-      }
-      btRxCnt = 0;
-    }
-    else if (BT_CharOK(btRxByte))
-    {
-      if (btRxCnt < sizeof(btRxBuf) - 1)
-      {
-        btRxBuf[btRxCnt++] = (char)btRxByte;
-      }
-    }
-    /* 乱码字节：直接跳过（2026-12-22 由"整帧丢弃"改为"忽略"——
-       电机噪声打坏一个字节不再杀掉整条指令，strstr 解析容忍帧内杂音） */
+    btLastRxTick = HAL_GetTick();
     HAL_UART_Receive_IT(&huart2, &btRxByte, 1);
   }
 }
 
-/** USART 错误回调：清标志并重新挂接收，避免一次噪声就断流 */
+/** USART 错误回调：清标志并重新挂接收，避免一次噪声就断流。
+ *  v2.2：不再清接收缓冲——一声噪声只坏一个字节，不再抹掉正在收的半条指令 */
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
   if (huart->Instance == USART2)
@@ -331,12 +279,70 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
     __HAL_UART_CLEAR_OREFLAG(huart);
     __HAL_UART_CLEAR_NEFLAG(huart);
     __HAL_UART_CLEAR_FEFLAG(huart);
-    btRxCnt = 0;
     HAL_UART_Receive_IT(&huart2, &btRxByte, 1);
   }
 }
 
 /* =============================== 辅助函数 =============================== */
+/** 帧里是否有"可以执行的内容"：含 stop 或任一数字。
+ *  用于空闲超时提交时过滤半截帧（比如只剩 "go," 没有数值，不执行） */
+static uint8_t BT_HasArg(const char *s)
+{
+  if (strstr(s, "stop") != NULL) { return 1; }
+  while (*s)
+  {
+    if (*s >= '0' && *s <= '9') { return 1; }
+    s++;
+  }
+  return 0;
+}
+
+/** 蓝牙接收轮询（主循环每圈调用）：
+ *  1) 从环形缓冲搬字节拼帧：'[' 开始新帧，']' / 换行 提交一帧，其它白名单字符拼入；
+ *  2) 空闲超时兜底：30ms 没新字节就把当前缓冲当一帧提交（']' 被噪声打掉也不丢指令）。 */
+static void BT_Poll(void)
+{
+  static char    cmdBuf[64];
+  static uint8_t cmdLen = 0;
+  uint8_t c;
+
+  while (btRingTail != btRingHead)
+  {
+    c = btRing[btRingTail];
+    btRingTail = (uint8_t)((btRingTail + 1) % BT_RING_SIZE);
+
+    if (c == '[')
+    {
+      cmdLen = 0;                       /* 新帧开始：丢掉没拼完的旧残片 */
+    }
+    else if (c == ']' || c == '\n' || c == '\r')
+    {
+      if (cmdLen > 0)
+      {
+        cmdBuf[cmdLen] = '\0';
+        BT_Parse(cmdBuf);
+        cmdLen = 0;
+      }
+    }
+    else if (BT_CharOK(c))
+    {
+      if (cmdLen < sizeof(cmdBuf) - 1) { cmdBuf[cmdLen++] = (char)c; }
+    }
+    /* 其它杂字节：跳过（帧内杂音不影响解析） */
+  }
+
+  /* 空闲超时提交：']' 丢了也能成帧 */
+  if (cmdLen > 0 && (HAL_GetTick() - btLastRxTick) >= BT_IDLE_FLUSH_MS)
+  {
+    if (BT_HasArg(cmdBuf))
+    {
+      cmdBuf[cmdLen] = '\0';
+      BT_Parse(cmdBuf);
+    }
+    cmdLen = 0;
+  }
+}
+
 /** 蓝牙回显：指令执行后回发 OK，手机端可直接确认收到 */
 static void BT_Ack(const char *msg)
 {
