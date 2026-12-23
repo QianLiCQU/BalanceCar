@@ -35,6 +35,7 @@
 static uint8_t  oledDiv  = 0;
 static uint16_t batDiv   = 0;
 static float    batVolt  = 12.0f;
+static uint8_t  btTelemOn = 0;   /* v2.3 遥测开关：收到 go 开，收到 stop 关 */
 
 /* ------------------------- 蓝牙接收环形缓冲（v2.2） -------------------------
    USART2 中断只负责把字节塞进环形缓冲；主循环 BT_Poll() 取字节、切帧、解析。
@@ -56,6 +57,7 @@ static uint8_t           btRxByte = 0;
 static void    SystemClock_Config(void);
 static void    BT_Parse(char *pkt);
 static void    BT_Poll(void);
+static void    BT_Telemetry(void);
 
 /* =============================== main =============================== */
 int main(void)
@@ -195,6 +197,9 @@ int main(void)
 
     /* ---- 蓝牙指令：取字节→切帧→解析（环形缓冲 + 空闲超时成帧）---- */
     BT_Poll();
+
+    /* ---- 蓝牙速度遥测：go 后每 200ms 发一帧带时间戳的数据，stop 停（v2.3）---- */
+    BT_Telemetry();
   }
 }
 
@@ -349,6 +354,29 @@ static void BT_Ack(const char *msg)
   HAL_UART_Transmit(&huart2, (uint8_t *)msg, (uint16_t)strlen(msg), 50);
 }
 
+/** 蓝牙速度遥测（v2.3）：主循环每圈调用，自己按 BT_TELEM_PERIOD_MS 限速。
+ *  收到 [go,...] 后开始发，收到 [stop] 后停止；发送期间每 200ms 一帧：
+ *    T:12345,V:+0.62,A:+3.1,F:10\r\n
+ *  T=上电后毫秒数(HAL_GetTick)，V=AveSpeed(转/秒)，A=倾角度，F=RunFlag、FallFlag。
+ *  阻塞发送约 30ms/帧（9600波特），期间 TIM6 控制中断与 USART2 接收中断照常工作，
+ *  收到的指令字节照常进环形缓冲，不受影响。 */
+static void BT_Telemetry(void)
+{
+  static uint32_t telemLastTick = 0;
+  char     buf[48];
+  uint32_t now = HAL_GetTick();
+
+  if (!btTelemOn) { return; }          /* go 之前 / stop 之后：不发 */
+  if ((now - telemLastTick) < BT_TELEM_PERIOD_MS) { return; }
+  telemLastTick = now;                 /* 固定 200ms 节拍，不随发送阻塞漂移 */
+
+  snprintf(buf, sizeof(buf), "T:%lu,V:%+.2f,A:%+.1f,F:%d%d\r\n",
+           (unsigned long)now, (double)AveSpeed, (double)Angle,
+           (int)RunFlag, (int)FallFlag);
+  HAL_UART_Transmit(&huart2, (uint8_t *)buf, (uint16_t)strlen(buf),
+                    BT_TELEM_TX_TIMEOUT);
+}
+
 /** 蓝牙指令解析：关键词检索式（容忍帧首 '[' 丢失），执行后回显。
  *  支持：[go,±速度] / [turn,±差速] / [stop] / [slider,名字,值] / [task,编号] */
 static void BT_Parse(char *pkt)
@@ -361,6 +389,7 @@ static void BT_Parse(char *pkt)
     /* [go,+1.5] 前进 1.5 转/秒；负值后退 */
     float v = (float)atof(p + 3);
     Control_SetSpeedTarget(v);
+    btTelemOn = 1;                      /* v2.3：收到 go 开始发遥测 */
     snprintf(ack, sizeof(ack), "OK go %+0.2f\r\n", (double)v);
     BT_Ack(ack);
   }
@@ -375,6 +404,7 @@ static void BT_Parse(char *pkt)
   else if (strstr(pkt, "stop") != NULL)
   {
     Control_StopMove();
+    btTelemOn = 0;                      /* v2.3：收到 stop 停止遥测 */
     BT_Ack("OK stop\r\n");
   }
   else if ((p = strstr(pkt, "slider,")) != NULL)

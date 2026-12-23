@@ -113,4 +113,11 @@
 #define BAT_LOW_VOLT          9.6f    // 低压报警阈值（3S 锂电，单节 3.2V 就要回充电）
 #define BAT_FULL_VOLT         12.6f
 
+/* ===================== 蓝牙速度遥测（v2.3）===================== */
+/* 收到 [go,...] 指令后开始发送，收到 [stop] 后停止；期间每 BT_TELEM_PERIOD_MS 发一帧：
+   T:毫秒时间戳,V:平均速度(转/秒),A:倾角(度),F:RunFlag FallFlag
+   例：T:12345,V:+0.62,A:+3.1,F:10  —— 平时不占蓝牙带宽 */
+#define BT_TELEM_PERIOD_MS    200     // 遥测周期 ms（5Hz）
+#define BT_TELEM_TX_TIMEOUT   100     // 发送超时 ms（9600 波特下 37 字节约 39ms）
+
 #endif /* __APP_CONFIG_H */
