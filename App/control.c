@@ -21,6 +21,9 @@
 /* v2.2：中断(Control_Loop)与主循环共享的变量加 volatile，防编译器缓存旧值 */
 volatile uint8_t  RunFlag = 0;
 volatile uint8_t  FallFlag = 0;
+/* v2.5：IMU 状态（供 OLED/遥测观测；Fault=读失败硬停，Noisy=加速度/角度异常冻结慢自整定） */
+volatile uint8_t  ImuFaultFlag = 0;
+volatile uint8_t  ImuNoisyFlag = 0;
 
 float Angle = 0, AngleAcc = 0, Yaw = 0;
 float LeftSpeed = 0, RightSpeed = 0, AveSpeed = 0, DifSpeed = 0;
@@ -28,6 +31,9 @@ int16_t LeftPWM = 0, RightPWM = 0, AvePWM = 0, DifPWM = 0;
 
 static volatile int16_t s_steerPWM = 0;    /* 遥控转向差速偏移（蓝牙下发），叠加在循迹差速上 */
 static volatile float   s_speedCmd = 0;    /* 遥控速度指令（蓝牙下发），经斜坡后给速度环 */
+/* v2.5：蓝牙 stop 只在主循环置请求位，真正的多字段复位放到 TIM6 的 50ms 分支里做，
+   避免主循环连续写 PID/滤波状态时被 ISR 从中间打断。 */
+static volatile uint8_t s_stopMoveReq = 0;
 int16_t LeftDeltaDbg = 0, RightDeltaDbg = 0;   /* 屏幕显示：本周期编码器原始脉冲 */
 float Odometer = 0;
 
@@ -48,11 +54,24 @@ volatile uint8_t    VertexCount = 0;
 static float s_gyroYBias = 0.0f;
 static float s_gyroZBias = 0.0f;
 
+/* v2.5：IMU 读失败/噪声计数（只在 10ms 角度任务里访问） */
+static uint16_t s_imuErrCnt = 0;       /* 连续 I2C 读失败次数 */
+static uint8_t  s_imuNoisyHold = 0;    /* 噪声标志保持拍数 */
+static uint8_t  s_imuAngleValid = 0;   /* 上一拍角度是否有效（首拍不做跳变比较） */
+static float    s_imuPrevAngle = 0.0f;
+
 /* 一键示教角度零点（长按 K1 触发）：手扶车身在真实平衡点静止 1 秒，
    采样加速度角平均作为零点补偿。2026-12-17 加入：
    手工填 ANGLE_CENTER_OFFSET 需要反复烧录逼近（0.4~1.2 来回试），
    示教法现场一次到位。 */
 static float s_angleZeroTrim = 0.0f;
+
+/* v2.5 重心/配平慢速自整定（角度偏置，度）。声明放前面，供 getter/示教/ISR 共用 */
+static volatile float   s_angleTrim = 0.0f;
+static volatile uint8_t s_trimEnabled = SPEED_TRIM_ENABLE;
+static volatile uint8_t s_trimClamped = 0;
+static volatile uint8_t s_trimReq = 0;    /* 0=无 1=开启 2=关闭（运行中按 ZERO_RATE 渐退） */
+static volatile uint8_t s_trimZeroing = 0; /* 1=关闭后正在把偏置渐退回 0 */
 
 /* ---------------- 零点掉电保存（内部 Flash 最后一扇区） ----------------
    STM32F407ZGT6 = 1MB Flash，扇区 11 起始 0x080E0000（128KB），
@@ -73,7 +92,10 @@ typedef struct
 static void Control_LoadZero(void)
 {
     const ZeroStore_t *s = (const ZeroStore_t *)ZERO_FLASH_ADDR;
-    if (s->magic == ZERO_MAGIC && s->magicInv == ~ZERO_MAGIC)
+    /* v2.5：magic 对不代表内容一定有效——Flash 异常/旧记录可能给出 NaN 或离谱零点，
+       直接拿来算角度会让纯 P 速度环持续跑偏，因此再加 finite 与 ±15° 范围校验。 */
+    if (s->magic == ZERO_MAGIC && s->magicInv == ~ZERO_MAGIC &&
+        isfinite(s->trim) && fabsf(s->trim) <= 15.0f)
     {
         s_angleZeroTrim = s->trim;
     }
@@ -85,6 +107,11 @@ static void Control_SaveZero(void)
     uint32_t secErr = 0;
     uint32_t trimBits;
     FLASH_EraseInitTypeDef er;
+
+    if (!isfinite(s_angleZeroTrim) || fabsf(s_angleZeroTrim) > 15.0f)
+    {
+        return;                         /* v2.5：坏零点不写 Flash，宁可保留旧值 */
+    }
 
     er.TypeErase    = FLASH_TYPEERASE_SECTORS;
     er.Sector       = ZERO_FLASH_SECTOR;
@@ -107,13 +134,41 @@ float Control_GetZeroTrim(void)
     return s_angleZeroTrim;
 }
 
+/** v2.5：读取慢自整定配平偏置（度） */
+float Control_GetAngleTrim(void)
+{
+    return s_angleTrim;
+}
+
+/** v2.5：是否启用慢自整定 */
+uint8_t Control_GetTrimEnabled(void)
+{
+    return s_trimEnabled;
+}
+
+/** v2.5：偏置是否顶到 ±SPEED_TRIM_MAX（提示需要机械配平/重新示教） */
+uint8_t Control_GetTrimClamped(void)
+{
+    return s_trimClamped;
+}
+
+/** v2.5：蓝牙开关慢自整定；只置请求位，由 50ms ISR 统一处理，避免与中断抢状态。
+ *  en=1：开启学习；运行中保留当前偏置，停机时从 0 重新学。
+ *  en=0：关闭学习；运行中按 ZERO_RATE 缓慢回零（避免角度目标阶跃），停机时立即清零。 */
+void Control_SetTrimEnable(uint8_t en)
+{
+    s_trimReq = en ? 1u : 2u;
+}
+
 /** 遥控：设定速度指令（转/秒），正=前进 负=后退，自动限幅 ±3。
  *  写入 s_speedCmd，由速度环每拍斜坡逼近，指令不直接突变速度环目标 */
-void Control_SetSpeedTarget(float t)
+float Control_SetSpeedTarget(float t)
 {
+    if (!isfinite(t)) { t = 0.0f; }     /* v2.5：NaN/Inf 不接受；NaN 当作停车 */
     if (t >  3.0f) { t =  3.0f; }
     if (t < -3.0f) { t = -3.0f; }
     s_speedCmd = t;
+    return t;                           /* 返回实际限幅值，蓝牙回显不再骗人 */
 }
 
 /** 遥控：设定转向差速偏移（PWM 量），正/负=左右，自动限幅 ±40 */
@@ -124,52 +179,84 @@ void Control_SetSteer(int16_t d)
     s_steerPWM = d;
 }
 
-/** 遥控停车：速度目标与转向偏移清零，并清速度环积分
- *  （否则行驶中累积的 ErrorInt 残留会让角度目标停在几度的前倾上） */
+/** 遥控停车（保持直立）：只清速度给定并发复位请求，由 50ms ISR 统一处理状态；
+ *  不直接把 SpeedPID.Target 清零——保留 50ms 斜坡受控减速，避免急刹反向过冲。
+ *  真正的硬停仍是 Control_Stop()（K1 / 倒地保护 / 任务完成）。 */
 void Control_StopMove(void)
 {
     s_speedCmd = 0.0f;
-    SpeedPID.Target = 0.0f;
-    SpeedPID.ErrorInt = 0.0f;
-    SpeedPID.Error0 = SpeedPID.Error1 = 0.0f;
-    SpeedPID.Out = 0.0f;
     s_steerPWM = 0;
+    s_stopMoveReq = 1;
 }
 
-/** 角度零点示教：采样 1 秒 AngleAcc 平均存为零点。调用期间车必须静止在平衡点！ */
-void Control_AngleTeachZero(void)
+/** 角度零点示教：采样 1 秒 AngleAcc 平均存为零点。调用期间车必须静止在平衡点！
+ *  v2.5：只累加成功读到的样本；有效样本不足 80% 不写 Flash，返回 0。 */
+uint8_t Control_AngleTeachZero(void)
 {
     int16_t AX, AY, AZ, GX, GY, GZ;
     float   sum = 0.0f;
     int16_t i;
+    uint16_t good = 0;
+
+    /* v2.5：示教在主循环里读 I2C，而 TIM6 的 Angle_Update 也会读同一个 I2C；
+       两个 HAL_I2C 事务并发会互相打断，导致示教读到旧值/误报 IMU 故障。
+       示教期间车必须是停止的，这里只暂停 TIM6 中断 1s（SysTick/USART 照常）。 */
+    HAL_NVIC_DisableIRQ(TIM6_DAC_IRQn);
 
     for (i = 0; i < 100; i++)           /* 100 × 10ms = 1 秒 */
     {
-        MPU6050_GetData(&AX, &AY, &AZ, &GX, &GY, &GZ);
-        sum += -atan2f((float)AX, (float)AZ) / 3.1415926f * 180.0f + ANGLE_CENTER_OFFSET;
+        if (MPU6050_GetData(&AX, &AY, &AZ, &GX, &GY, &GZ))
+        {
+            sum += -atan2f((float)AX, (float)AZ) / 3.1415926f * 180.0f + ANGLE_CENTER_OFFSET;
+            good++;
+        }
         HAL_Delay(10);
     }
-    s_angleZeroTrim = sum / 100.0f;
+    HAL_NVIC_EnableIRQ(TIM6_DAC_IRQn);
+
+    if (good < 80)
+    {
+        ImuFaultFlag = 1;
+        return 0;                       /* IMU 读数不稳：不覆盖旧零点、不写 Flash */
+    }
+    s_angleZeroTrim = sum / (float)good;
     Angle = 0.0f;                       /* 滤波器同步归零，避免示教瞬态 */
+    ImuFaultFlag = 0;                   /* 本次示教读到了足够有效样本，清故障状态 */
+    /* v2.5：重新示教 = 重新标定，重心慢偏置估计也清零，下次站在平衡点再慢慢学 */
+    s_angleTrim = 0.0f;
+    s_trimClamped = 0;
+    s_trimZeroing = 0;
     Control_SaveZero();                 /* 写进内部 Flash，断电不丢 */
+    return 1;
 }
 
-/** 陀螺仪零偏自动标定：采样 1 秒取平均。调用期间车必须保持静止！ */
-void Control_GyroCalibrate(void)
+/** 陀螺仪零偏自动标定：采样 1 秒取平均。调用期间车必须保持静止！
+ *  v2.5：只累加成功样本；有效样本不足 160/200 返回 0，不强改已有零偏。 */
+uint8_t Control_GyroCalibrate(void)
 {
     int16_t AX, AY, AZ, GX, GY, GZ;
     int32_t sumY = 0, sumZ = 0;
     int16_t i;
+    uint16_t good = 0;
 
     for (i = 0; i < 200; i++)           /* 200 × 5ms = 1 秒 */
     {
-        MPU6050_GetData(&AX, &AY, &AZ, &GX, &GY, &GZ);
-        sumY += GY;
-        sumZ += GZ;
+        if (MPU6050_GetData(&AX, &AY, &AZ, &GX, &GY, &GZ))
+        {
+            sumY += GY;
+            sumZ += GZ;
+            good++;
+        }
         HAL_Delay(5);
     }
-    s_gyroYBias = (float)sumY / 200.0f;
-    s_gyroZBias = (float)sumZ / 200.0f;
+    if (good < 160)
+    {
+        ImuFaultFlag = 1;
+        return 0;
+    }
+    s_gyroYBias = (float)sumY / (float)good;
+    s_gyroZBias = (float)sumZ / (float)good;
+    return 1;
 }
 
 /* 各任务需要的顶点数：任务1到B即停(1)；任务2/3一圈回起点(4)；任务4连跑4圈(16) */
@@ -236,24 +323,46 @@ void Control_Init(void)
 
     PID_Init(&AnglePID);  PID_Init(&SpeedPID);  PID_Init(&TrackPID);
     Control_LoadZero();               /* 恢复上次示教的角度零点（若有） */
+    ImuFaultFlag = 0;  ImuNoisyFlag = 0;
+    s_imuErrCnt = 0;  s_imuNoisyHold = 0;  s_imuAngleValid = 0;  s_imuPrevAngle = Angle;
+    /* v2.5：上电默认按编译宏决定是否开启慢自整定；偏置从 0 开始学 */
+    s_angleTrim = 0.0f;
+    s_trimEnabled = SPEED_TRIM_ENABLE;
+    s_trimClamped = 0;
+    s_trimReq = 0;
+    s_trimZeroing = 0;
     RunFlag = 0;  CarState = CAR_IDLE;
 }
 
 void Control_Start(void)
 {
+    s_stopMoveReq = 0;
     PID_Init(&AnglePID);  PID_Init(&SpeedPID);  PID_Init(&TrackPID);
     Odometer = 0;  Yaw = 0;  VertexCount = 0;  FallFlag = 0;
     lastVertexOdometer = -10000.0f;
     s_speedFilt = 0.0f;  s_startKick = 0;  s_startKickTicks = 0;  s_speedCmdLast = 0.0f;
     s_speedCmd = 0.0f;  s_steerPWM = 0;     /* 遥控指令也清零，防上次残留 */
+    /* v2.5：重新启动时清 IMU 故障/噪声计数，让修好/重新固定后的传感器可重新学习；
+       若仍然读失败，50ms 后会再次触发硬停。 */
+    ImuFaultFlag = 0;  ImuNoisyFlag = 0;
+    s_imuErrCnt = 0;  s_imuNoisyHold = 0;  s_imuAngleValid = 0;  s_imuPrevAngle = Angle;
+    /* v2.5：启停都清显示/输出量，避免停车后 OLED/遥测还显示旧 PWM 或旧差速 */
+    AvePWM = 0;  DifPWM = 0;  LeftPWM = 0;  RightPWM = 0;
     RunFlag = 1;  CarState = CAR_RUN;
     Motor_Standby(1);                 // 使能 TB6612
 }
 
 void Control_Stop(void)
 {
-    RunFlag = 0;  CarState = CAR_IDLE;
+    RunFlag = 0;
+    /* 任务完成时调用者先置 CAR_DONE，再调本函数硬停；不要把它覆盖成 IDLE */
+    if (CarState != CAR_DONE) { CarState = CAR_IDLE; }
+    s_stopMoveReq = 0;
+    s_speedCmd = 0.0f;  s_steerPWM = 0;
     s_speedFilt = 0.0f;  s_startKick = 0;  s_startKickTicks = 0;  s_speedCmdLast = 0.0f;
+    SpeedPID.Target = 0.0f;  SpeedPID.Out = 0.0f;  SpeedPID.ErrorInt = 0.0f;
+    AnglePID.Target = 0.0f;  AnglePID.Out = 0.0f;
+    AvePWM = 0;  DifPWM = 0;  LeftPWM = 0;  RightPWM = 0;
     Motor_SetPWM(1, 0);  Motor_SetPWM(2, 0);
     Motor_Standby(0);                 // 关断 TB6612
 }
@@ -262,8 +371,26 @@ void Control_Stop(void)
 static void Angle_Update(void)
 {
     int16_t AX, AY, AZ, GX, GY, GZ;
-    MPU6050_GetData(&AX, &AY, &AZ, &GX, &GY, &GZ);
+    uint8_t ok = MPU6050_GetData(&AX, &AY, &AZ, &GX, &GY, &GZ);
 
+    if (!ok)
+    {
+        /* v2.5：读失败时不再把旧陀螺值继续积分。单拍只计数/冻结自整定，
+           连续失败达到 IMU_ERR_LIMIT 则判 IMU 故障并硬停（避免用假角度保持平衡）。 */
+        if (s_imuErrCnt < 0xFFFFu) { s_imuErrCnt++; }
+        s_imuNoisyHold = IMU_NOISY_HOLD;
+        ImuNoisyFlag = 1;
+        s_imuAngleValid = 0;
+        if (s_imuErrCnt >= IMU_ERR_LIMIT)
+        {
+            ImuFaultFlag = 1;
+            if (RunFlag) { Control_Stop(); }
+        }
+        return;
+    }
+    s_imuErrCnt = 0;
+
+    float prevAngle = Angle;            /* 本拍失败时回退，避免 NaN 污染后续积分 */
     float gy = (float)GY - GYRO_Y_OFFSET - s_gyroYBias;
     float gz = (float)GZ - GYRO_Z_OFFSET - s_gyroZBias;
 
@@ -276,6 +403,34 @@ static void Angle_Update(void)
 
     /* 互补滤波 */
     Angle = COMPLEMENT_ALPHA * AngleAcc + (1.0f - COMPLEMENT_ALPHA) * angleGyro;
+
+    if (!isfinite(Angle) || !isfinite(AngleAcc))
+    {
+        Angle = prevAngle;              /* 本拍坏数据不进入后续积分 */
+        AngleAcc = prevAngle;
+        ImuFaultFlag = 1;
+        s_imuNoisyHold = IMU_NOISY_HOLD;
+        ImuNoisyFlag = 1;
+        if (RunFlag) { Control_Stop(); }
+        return;
+    }
+
+    /* v2.5：IMU 松动/振动检测。只置状态标志给“慢自整定”冻结用，不直接硬停：
+       加速度模长明显偏离 1g，或相邻 10ms 角度跳变超过阈值。 */
+    {
+        float ax = (float)AX, ay = (float)AY, az = (float)AZ;
+        float g  = sqrtf(ax * ax + ay * ay + az * az) / 16384.0f;
+        uint8_t noisy = (g < IMU_ACCEL_MIN_G || g > IMU_ACCEL_MAX_G) ? 1u : 0u;
+        if (s_imuAngleValid &&
+            fabsf(Angle - s_imuPrevAngle) > IMU_ANGLE_JUMP_DEG) { noisy = 1u; }
+        if (fabsf(gy) / GYRO_LSB_PER_DPS > IMU_GYRO_NOISY_DPS ||
+            fabsf(gz) / GYRO_LSB_PER_DPS > IMU_GYRO_NOISY_DPS) { noisy = 1u; }
+        if (noisy) { s_imuNoisyHold = IMU_NOISY_HOLD; }
+        else if (s_imuNoisyHold > 0) { s_imuNoisyHold--; }
+        ImuNoisyFlag = (s_imuNoisyHold > 0) ? 1u : 0u;
+    }
+    s_imuPrevAngle = Angle;
+    s_imuAngleValid = 1;
 
     /* 航向角积分（顶点/转弯校核用） */
     Yaw += gz / GYRO_LSB_PER_DPS * ANGLE_DT;
@@ -379,6 +534,10 @@ void Control_Loop(void)
         }
         else
         {
+            /* v2.5：停机时把显示量也清零，OLED/遥测不再残留旧 PWM */
+            AvePWM = 0;
+            LeftPWM = 0;
+            RightPWM = 0;
             Motor_SetPWM(1, 0);
             Motor_SetPWM(2, 0);
         }
@@ -390,19 +549,80 @@ void Control_Loop(void)
         cntSpeed = 0;
         Speed_Update();
 
+        /* v2.5：主循环 [stop] 请求在这里统一复位，避免和 TIM6 抢多字段写。
+           注意保留 SpeedPID.Target，让下面的斜坡受控减速——不要直接清零造成急刹。 */
+        if (s_stopMoveReq)
+        {
+            s_stopMoveReq = 0;
+            s_speedFilt = AveSpeed;         /* 用当前速度对齐 EMA，不留下旧方向 */
+            s_startKick = 0;
+            s_startKickTicks = 0;
+            s_speedCmdLast = 0.0f;
+            SpeedPID.ErrorInt = 0.0f;
+            SpeedPID.Out = 0.0f;            /* 本拍 PID_Update 会重新算，只是清旧显示 */
+            DifPWM = 0;                     /* 清掉上一段转向差速 */
+        }
+
+        /* v2.5：蓝牙 [trim,1/0] 请求在 ISR 里统一处理（见 Control_SetTrimEnable） */
+        if (s_trimReq == 1u)
+        {
+            s_trimReq = 0;
+            s_trimEnabled = 1;
+            s_trimZeroing = 0;
+            if (!RunFlag)
+            {
+                s_angleTrim = 0.0f;         /* 停机状态：重新学；运行中保留偏置防跳变 */
+                s_trimClamped = 0;
+            }
+        }
+        else if (s_trimReq == 2u)
+        {
+            s_trimReq = 0;
+            s_trimEnabled = 0;
+            s_trimClamped = 0;
+            if (!RunFlag)
+            {
+                s_angleTrim = 0.0f;         /* 停机状态可以直接清 */
+                s_trimZeroing = 0;
+            }
+            else
+            {
+                s_trimZeroing = 1;          /* 运行中不能阶跃清 2.5° 角度目标，会带倒 */
+            }
+        }
+        if (s_trimZeroing)
+        {
+            if (s_angleTrim > SPEED_TRIM_ZERO_RATE)
+            {
+                s_angleTrim -= SPEED_TRIM_ZERO_RATE;
+            }
+            else if (s_angleTrim < -SPEED_TRIM_ZERO_RATE)
+            {
+                s_angleTrim += SPEED_TRIM_ZERO_RATE;
+            }
+            else
+            {
+                s_angleTrim = 0.0f;
+                s_trimZeroing = 0;
+            }
+        }
+
         if (RunFlag)
         {
-            /* 目标速度斜坡：每拍最多向指令靠拢 SPEED_TARGET_RAMP（=1转/s²），
-               物理上限制"油门变化率"，防指令突变引起的冲击 */
-            if (SpeedPID.Target < s_speedCmd)
+            /* 目标速度斜坡：加速用 SPEED_TARGET_RAMP（1转/s²），
+               指令为0（停车）时用更快但受限的 SPEED_STOP_RAMP 受控减速。 */
             {
-                SpeedPID.Target += SPEED_TARGET_RAMP;
-                if (SpeedPID.Target > s_speedCmd) { SpeedPID.Target = s_speedCmd; }
-            }
-            else if (SpeedPID.Target > s_speedCmd)
-            {
-                SpeedPID.Target -= SPEED_TARGET_RAMP;
-                if (SpeedPID.Target < s_speedCmd) { SpeedPID.Target = s_speedCmd; }
+                float ramp = (s_speedCmd == 0.0f) ? SPEED_STOP_RAMP : SPEED_TARGET_RAMP;
+                if (SpeedPID.Target < s_speedCmd)
+                {
+                    SpeedPID.Target += ramp;
+                    if (SpeedPID.Target > s_speedCmd) { SpeedPID.Target = s_speedCmd; }
+                }
+                else if (SpeedPID.Target > s_speedCmd)
+                {
+                    SpeedPID.Target -= ramp;
+                    if (SpeedPID.Target < s_speedCmd) { SpeedPID.Target = s_speedCmd; }
+                }
             }
 
             /* 速度环 → 角度目标（串级） */
@@ -417,11 +637,24 @@ void Control_Loop(void)
                v2.1：刹车改用"平滑速度"判定（指数平均），滤掉编码器毛刺——
                毛刺只闪一拍，真被推是持续快，站立抽搐因此消除 */
             {
+                float e_fast = SpeedPID.Target - AveSpeed;   /* 瞬时误差，基础 P 用 */
                 float e, ae;
+
+                /* v2.5：过零/换向时 EMA 还停在旧方向的话，先把它对齐到实际速度，
+                   避免 stop 后瞬时速度已经反向、滤波速度仍为正，brake 反而加力 */
+                if ((AveSpeed > 0.0f && s_speedFilt < 0.0f) ||
+                    (AveSpeed < 0.0f && s_speedFilt > 0.0f))
+                {
+                    s_speedFilt = AveSpeed;
+                }
                 s_speedFilt = s_speedFilt * 0.6f + AveSpeed * 0.4f;  /* 平滑速度 */
                 e  = SpeedPID.Target - s_speedFilt;
                 ae = fabsf(e);
-                if (ae > SPEED_BRAKE_DB)
+                /* v2.5：只有快/慢误差同号时才追加 brake；过零瞬间异号 = 滤波滞后，
+                   此时让基础 P 单独把速度拉回零，避免反向过冲 */
+                if (ae > SPEED_BRAKE_DB &&
+                    ((e_fast > 0.0f && e > 0.0f) ||
+                     (e_fast < 0.0f && e < 0.0f)))
                 {
                     float extra = (ae - SPEED_BRAKE_DB) * SPEED_BRAKE_KP;
                     SpeedPID.Out += (e > 0) ? extra : -extra;
@@ -454,7 +687,48 @@ void Control_Loop(void)
                     s_startKickTicks++;
                 }
             }
-            AnglePID.Target = SpeedPID.Out;
+            /* v2.5：重心/配平慢速自整定。
+               纯 P 速度环在固定重心偏置下只能靠稳态速度误差换配平角；
+               这里把慢偏置 s_angleTrim 叠加到角度目标，只在：
+                 - 零速命令（站立/stop 后），不在 go
+                 - 速度环输出未接近饱和（抗饱和）
+                 - 速度误差在 0.08~1.0 rev/s（小抖动/大瞬态都不学）
+                 - |Angle| < 15°、无起步助推、IMU 无读失败/噪声
+               条件下每 50ms 最多改 0.015°（0.3°/s）。偏置限 ±2.5°，顶限幅会置 clamped。 */
+            {
+                float e_raw = SpeedPID.Target - AveSpeed;
+
+                if (s_trimEnabled &&
+                    fabsf(s_speedCmd) < 0.05f &&
+                    fabsf(SpeedPID.Out) < SPEED_TRIM_OUT_GUARD &&
+                    fabsf(e_raw) < SPEED_TRIM_E_MAX &&
+                    fabsf(e_raw) > SPEED_TRIM_DEADBAND &&
+                    fabsf(Angle) < SPEED_TRIM_ANGLE_MAX &&
+                    !s_startKick && !ImuFaultFlag && !ImuNoisyFlag &&
+                    s_imuErrCnt == 0)
+                {
+                    float d = SPEED_TRIM_KI * e_raw;
+                    if (d >  SPEED_TRIM_RATE) { d =  SPEED_TRIM_RATE; }
+                    if (d < -SPEED_TRIM_RATE) { d = -SPEED_TRIM_RATE; }
+                    s_angleTrim += d;
+                    if (s_angleTrim >  SPEED_TRIM_MAX) { s_angleTrim =  SPEED_TRIM_MAX; }
+                    if (s_angleTrim < -SPEED_TRIM_MAX) { s_angleTrim = -SPEED_TRIM_MAX; }
+                }
+
+                /* 顶到限幅且误差仍把它往外推：说明机械配平/零点偏得太多，需要人工处理 */
+                s_trimClamped =
+                    (s_trimEnabled &&
+                     fabsf(s_angleTrim) >= (SPEED_TRIM_MAX - 0.001f) &&
+                     ((s_angleTrim > 0.0f && e_raw > 0.0f) ||
+                      (s_angleTrim < 0.0f && e_raw < 0.0f))) ? 1u : 0u;
+
+                {
+                    float angleCmd = SpeedPID.Out + s_angleTrim;
+                    if (angleCmd > SpeedPID.OutMax) { angleCmd = SpeedPID.OutMax; }
+                    if (angleCmd < SpeedPID.OutMin) { angleCmd = SpeedPID.OutMin; }
+                    AnglePID.Target = angleCmd;
+                }
+            }
 
             /* 灰度采样只放在主循环（OLED 刷新处约 25~40ms 一次，足够覆盖 18mm 十字）。
                绝不能在 TIM6 中断里调 Tracking_Update()：其内部 HAL_I2C 阻塞调用和

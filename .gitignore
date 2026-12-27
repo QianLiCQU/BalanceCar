@@ -12,3 +12,6 @@ JLinkSettings.ini
 # 系统垃圾
 Thumbs.db
 .DS_Store
+
+# IDE 个人配置（不入库，避免把本机 .idea 推给同学）
+.idea/

@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
 
 /* ===== 编码器隔离诊断开关（测完务必改回 0 再烧）=====
  * 置 1：MX_TIM_Init 把 PA15/PA1/PA6/PA7 配成 AF 之后，立刻覆盖成 ANALOG。
@@ -35,7 +36,15 @@
 static uint8_t  oledDiv  = 0;
 static uint16_t batDiv   = 0;
 static float    batVolt  = 12.0f;
-static uint8_t  btTelemOn = 0;   /* v2.3 遥测开关：收到 go 开，收到 stop 关 */
+/* v2.5 遥测开关：
+   - 收到 go：开；收到 stop：再保持 BT_TELEM_STOP_HOLD_MS（默认 2s）后自动关，
+     这样能观察减速/反向过程；
+   - 手动 [telem,1] 常开（不被 stop 自动关），[telem,0] 关闭。 */
+static uint8_t  btTelemOn = 0;
+static uint8_t  btTelemManual = 0;
+static uint8_t  btTelemStopHold = 0;
+static uint32_t btTelemStopTick = 0;
+static uint32_t btTelemLastTick = 0;
 
 /* ------------------------- 蓝牙接收环形缓冲（v2.2） -------------------------
    USART2 中断只负责把字节塞进环形缓冲；主循环 BT_Poll() 取字节、切帧、解析。
@@ -99,19 +108,32 @@ int main(void)
 
   Motor_Init();                  /* PWMA/PWMB 启动（TIM1_CH3 / TIM4_CH2） */
   Encoder_Init();                /* TIM2 / TIM3 编码器模式 */
-  MPU6050_Init();                /* I2C1 初始化 6050 */
+  uint8_t mpuReady = MPU6050_Init();  /* v2.5：I2C1 初始化 6050，返回 1=成功 */
   Tracking_Init();
   Control_Init();                /* 三环 PID 装初值 */
 
   /* 陀螺仪零偏自动标定：屏幕上提示保持静止，采样 1 秒（此刻 TIM6 还没启动，无干扰） */
   OLED_Clear();
-  OLED_ShowString(0, 0,  "GYRO CAL...");
-  OLED_ShowString(0, 16, "KEEP STILL!");
-  OLED_Update();
-  Control_GyroCalibrate();
-  OLED_Clear();
-  OLED_ShowString(0, 0,  "CAL OK");
-  OLED_Update();
+  if (!mpuReady)
+  {
+    OLED_ShowString(0, 0,  "MPU INIT ERR");
+    OLED_ShowString(0, 16, "FIX MPU / WIRING");
+    OLED_Update();
+    ImuFaultFlag = 1;
+    HAL_Delay(1200);
+  }
+  else
+  {
+    OLED_ShowString(0, 0,  "GYRO CAL...");
+    OLED_ShowString(0, 16, "KEEP STILL!");
+    OLED_Update();
+    uint8_t calOk = Control_GyroCalibrate();   /* v2.5：有效样本不足会返回 0 */
+    OLED_Clear();
+    OLED_ShowString(0, 0, calOk ? "CAL OK" : "CAL ERR");
+    OLED_ShowString(0, 16, calOk ? "MPU FIXED?" : "CHECK MPU/STILL");
+    OLED_Update();
+    HAL_Delay(300);
+  }
 
   /* 蓝牙：开 USART2 单字节接收中断 */
   HAL_UART_Receive_IT(&huart2, &btRxByte, 1);
@@ -145,10 +167,18 @@ int main(void)
           OLED_ShowString(0, 0,  "ZERO TEACH...");
           OLED_ShowString(0, 16, "HOLD BALANCE!");
           OLED_Update();
-          Control_AngleTeachZero();
+          uint8_t zeroOk = Control_AngleTeachZero();   /* v2.5：样本不足不写 Flash */
           OLED_Clear();
-          OLED_Printf(0, 0,  "ZERO OK");
-          OLED_Printf(0, 16, "trim:%+06.2f", Control_GetZeroTrim());
+          if (zeroOk)
+          {
+            OLED_Printf(0, 0,  "ZERO OK");
+            OLED_Printf(0, 16, "trim:%+06.2f", Control_GetZeroTrim());
+          }
+          else
+          {
+            OLED_ShowString(0, 0,  "ZERO ERR");
+            OLED_ShowString(0, 16, "CHECK MPU/STILL");
+          }
           OLED_Update();
         }
         else if (dt >= 30)
@@ -181,14 +211,30 @@ int main(void)
       /* 第三行：左右 PWM 输出 + 运行/倒地标志（编码器寄存器已验证，功成身退） */
       OLED_Printf(0, 32, "P:%+4d/%+4d F%d%d",
                   (int)LeftPWM, (int)RightPWM, (int)RunFlag, (int)FallFlag);
-      /* 第二行：TIM2 计数器 / 四根引脚电平 / TIM3 计数器 */
-      OLED_Printf(0, 48, "C1:%05d L%d%d%d%d C2:%05d",
-                  (int)(TIM2->CNT & 0xFFFF),
-                  (GPIOA->IDR & GPIO_PIN_15) ? 1 : 0,   /* 左 A */
-                  (GPIOA->IDR & GPIO_PIN_1)  ? 1 : 0,   /* 左 B */
-                  (GPIOA->IDR & GPIO_PIN_6)  ? 1 : 0,   /* 右 A */
-                  (GPIOA->IDR & GPIO_PIN_7)  ? 1 : 0,   /* 右 B */
-                  (int)(TIM3->CNT & 0xFFFF));
+      /* 第四行：v2.5 IMU 故障/噪声优先显示，否则保留编码器调试行 */
+      if (ImuFaultFlag)
+      {
+        OLED_ShowString(0, 48, "IMU FAULT - FIX");
+      }
+      else if (ImuNoisyFlag)
+      {
+        OLED_ShowString(0, 48, "IMU NOISY/LOOSE");
+      }
+      else if (Control_GetTrimEnabled())
+      {
+        OLED_Printf(0, 48, "TRIM:%+05.2f%s", Control_GetAngleTrim(),
+                    Control_GetTrimClamped() ? "!" : " ");
+      }
+      else
+      {
+        OLED_Printf(0, 48, "C1:%05d L%d%d%d%d C2:%05d",
+                    (int)(TIM2->CNT & 0xFFFF),
+                    (GPIOA->IDR & GPIO_PIN_15) ? 1 : 0,   /* 左 A */
+                    (GPIOA->IDR & GPIO_PIN_1)  ? 1 : 0,   /* 左 B */
+                    (GPIOA->IDR & GPIO_PIN_6)  ? 1 : 0,   /* 右 A */
+                    (GPIOA->IDR & GPIO_PIN_7)  ? 1 : 0,   /* 右 B */
+                    (int)(TIM3->CNT & 0xFFFF));
+      }
       OLED_Update();
     }
 
@@ -354,6 +400,61 @@ static void BT_Ack(const char *msg)
   HAL_UART_Transmit(&huart2, (uint8_t *)msg, (uint16_t)strlen(msg), 50);
 }
 
+/** v2.5：slider 参数校验——拒绝 NaN/Inf、负增益和明显失控的超大值。
+ *  返回 1=已写入，0=拒绝（调用者回 ERR）。
+ *  Ki 只允许很小范围：历史上速度环 Ki=0.1 曾引发极限环，别让 APP 随手调大。 */
+static uint8_t BT_Finite(float v)
+{
+  return isfinite(v) ? 1u : 0u;
+}
+
+static uint8_t BT_SetSlider(const char *name, float v)
+{
+  if (name == NULL || !BT_Finite(v)) { return 0; }
+
+  if (!strcmp(name, "AngleKp"))
+  {
+    if (v < 0.1f || v > 20.0f) { return 0; }
+    AnglePID.Kp = v;  return 1;
+  }
+  if (!strcmp(name, "AngleKi"))
+  {
+    if (v < 0.0f || v > 0.05f) { return 0; }
+    AnglePID.Ki = v;  return 1;
+  }
+  if (!strcmp(name, "AngleKd"))
+  {
+    if (v < 0.0f || v > 20.0f) { return 0; }
+    AnglePID.Kd = v;  return 1;
+  }
+  if (!strcmp(name, "SpeedKp"))
+  {
+    if (v < 0.1f || v > 6.0f) { return 0; }
+    SpeedPID.Kp = v;  return 1;
+  }
+  if (!strcmp(name, "SpeedKi"))
+  {
+    if (v < 0.0f || v > 0.05f) { return 0; }
+    SpeedPID.Ki = v;  return 1;
+  }
+  if (!strcmp(name, "SpeedKd"))
+  {
+    if (v < 0.0f || v > 2.0f) { return 0; }
+    SpeedPID.Kd = v;  return 1;
+  }
+  if (!strcmp(name, "TrackKp"))
+  {
+    if (v < 0.0f || v > 10.0f) { return 0; }
+    TrackPID.Kp = v;  return 1;
+  }
+  if (!strcmp(name, "Offset"))
+  {
+    if (v < 0.0f || v > 6.0f) { return 0; }
+    AnglePID.OutOffset = v;  return 1;
+  }
+  return 0;
+}
+
 /** 蓝牙速度遥测（v2.3）：主循环每圈调用，自己按 BT_TELEM_PERIOD_MS 限速。
  *  收到 [go,...] 后开始发，收到 [stop] 后停止；发送期间每 200ms 一帧：
  *    T:12345,V:+0.62,A:+3.1,F:10\r\n
@@ -362,17 +463,30 @@ static void BT_Ack(const char *msg)
  *  收到的指令字节照常进环形缓冲，不受影响。 */
 static void BT_Telemetry(void)
 {
-  static uint32_t telemLastTick = 0;
-  char     buf[48];
+  char     buf[128];
   uint32_t now = HAL_GetTick();
 
-  if (!btTelemOn) { return; }          /* go 之前 / stop 之后：不发 */
-  if ((now - telemLastTick) < BT_TELEM_PERIOD_MS) { return; }
-  telemLastTick = now;                 /* 固定 200ms 节拍，不随发送阻塞漂移 */
+  if (!btTelemOn) { return; }
+  /* stop 后的保持窗口到期：自动关闭（除非 [telem,1] 手动常开） */
+  if (btTelemStopHold && !btTelemManual &&
+      (now - btTelemStopTick) >= BT_TELEM_STOP_HOLD_MS)
+  {
+    btTelemOn = 0;
+    btTelemStopHold = 0;
+    return;
+  }
+  if ((now - btTelemLastTick) < BT_TELEM_PERIOD_MS) { return; }
+  btTelemLastTick = now;               /* 固定 200ms 节拍，不随发送阻塞漂移 */
 
-  snprintf(buf, sizeof(buf), "T:%lu,V:%+.2f,A:%+.1f,F:%d%d\r\n",
+  /* v2.5：新增 S=速度目标(斜坡后)、C=角度目标、P=平均 PWM、B=慢自整定偏置、
+     Z=trim 启用/顶限幅，配合 V/A/F/I 可看 stop 后是否还在反向、角度目标是否残留 */
+  snprintf(buf, sizeof(buf),
+           "T:%lu,V:%+.2f,A:%+.1f,S:%+.2f,C:%+.1f,P:%+d,F:%d%d,I:%d%d,B:%+.2f,Z:%d%d\r\n",
            (unsigned long)now, (double)AveSpeed, (double)Angle,
-           (int)RunFlag, (int)FallFlag);
+           (double)SpeedPID.Target, (double)AnglePID.Target, (int)AvePWM,
+           (int)RunFlag, (int)FallFlag, (int)ImuFaultFlag, (int)ImuNoisyFlag,
+           (double)Control_GetAngleTrim(),
+           (int)Control_GetTrimEnabled(), (int)Control_GetTrimClamped());
   HAL_UART_Transmit(&huart2, (uint8_t *)buf, (uint16_t)strlen(buf),
                     BT_TELEM_TX_TIMEOUT);
 }
@@ -388,49 +502,86 @@ static void BT_Parse(char *pkt)
   {
     /* [go,+1.5] 前进 1.5 转/秒；负值后退 */
     float v = (float)atof(p + 3);
-    Control_SetSpeedTarget(v);
-    btTelemOn = 1;                      /* v2.3：收到 go 开始发遥测 */
-    snprintf(ack, sizeof(ack), "OK go %+0.2f\r\n", (double)v);
+    float applied = Control_SetSpeedTarget(v);   /* v2.5：回显实际限幅后的值 */
+    btTelemOn = 1;                      /* 收到 go 开始发遥测 */
+    btTelemStopHold = 0;
+    btTelemLastTick = HAL_GetTick() - BT_TELEM_PERIOD_MS;  /* 首帧立即发 */
+    snprintf(ack, sizeof(ack), "OK go %+0.2f\r\n", (double)applied);
     BT_Ack(ack);
   }
   else if ((p = strstr(pkt, "turn,")) != NULL)
   {
     /* [turn,+20] 转向差速偏移，正/负=左右；[turn,0] 回正 */
     int d = atoi(p + 5);
+    if (d > 40)  { d = 40; }
+    if (d < -40) { d = -40; }
     Control_SetSteer((int16_t)d);
     snprintf(ack, sizeof(ack), "OK turn %d\r\n", d);
     BT_Ack(ack);
   }
+  else if ((p = strstr(pkt, "trim,")) != NULL)
+  {
+    /* [trim,1] 开启并清零重新学习；[trim,0] 关闭并清零。请求在 50ms ISR 里执行 */
+    int en = atoi(p + 5);
+    Control_SetTrimEnable(en ? 1u : 0u);
+    snprintf(ack, sizeof(ack), "OK trim %d\r\n", en ? 1 : 0);
+    BT_Ack(ack);
+  }
+  else if ((p = strstr(pkt, "telem,")) != NULL)
+  {
+    /* [telem,1] 常开遥测（站立诊断用）；[telem,0] 关闭 */
+    int en = atoi(p + 6);
+    if (en)
+    {
+      btTelemOn = 1;
+      btTelemManual = 1;
+      btTelemStopHold = 0;
+      btTelemLastTick = HAL_GetTick() - BT_TELEM_PERIOD_MS;
+      BT_Ack("OK telem 1\r\n");
+    }
+    else
+    {
+      btTelemOn = 0;
+      btTelemManual = 0;
+      btTelemStopHold = 0;
+      BT_Ack("OK telem 0\r\n");
+    }
+  }
   else if (strstr(pkt, "stop") != NULL)
   {
     Control_StopMove();
-    btTelemOn = 0;                      /* v2.3：收到 stop 停止遥测 */
+    /* v2.5：不再立刻关遥测；非手动模式下再保持 2s 后自动关，方便观察 stop 后过程 */
+    if (btTelemOn && !btTelemManual)
+    {
+      btTelemStopHold = 1;
+      btTelemStopTick = HAL_GetTick();
+    }
     BT_Ack("OK stop\r\n");
   }
   else if ((p = strstr(pkt, "slider,")) != NULL)
   {
-    /* [slider,AngleKp,5.2] */
+    /* [slider,AngleKp,5.2]：v2.5 加 finite/范围校验，非法值不写并回 ERR */
     char *name = strtok(p + 7, ",");
     char *val  = strtok(NULL, "]");
     float v;
-    if (name == NULL || val == NULL) { return; }
+    if (name == NULL || val == NULL) { BT_Ack("ERR slider\r\n"); return; }
     v = (float)atof(val);
-
-    if      (!strcmp(name, "AngleKp"))  { AnglePID.Kp = v; }
-    else if (!strcmp(name, "AngleKi"))  { AnglePID.Ki = v; }
-    else if (!strcmp(name, "AngleKd"))  { AnglePID.Kd = v; }
-    else if (!strcmp(name, "SpeedKp"))  { SpeedPID.Kp = v; }
-    else if (!strcmp(name, "SpeedKi"))  { SpeedPID.Ki = v; }
-    else if (!strcmp(name, "SpeedKd"))  { SpeedPID.Kd = v; }
-    else if (!strcmp(name, "TrackKp"))  { TrackPID.Kp = v; }
-    else if (!strcmp(name, "Offset"))   { AnglePID.OutOffset = v; }
-
-    snprintf(ack, sizeof(ack), "OK %s %0.2f\r\n", name, (double)v);
+    if (BT_SetSlider(name, v))
+    {
+      snprintf(ack, sizeof(ack), "OK %s %0.2f\r\n", name, (double)v);
+    }
+    else
+    {
+      snprintf(ack, sizeof(ack), "ERR %s %0.2f\r\n", name, (double)v);
+    }
     BT_Ack(ack);
   }
   else if ((p = strstr(pkt, "task,")) != NULL)
   {
-    TaskID = (uint8_t)atoi(p + 5);
+    int t = atoi(p + 5);
+    if (t < 1) { t = 1; }
+    if (t > 4) { t = 4; }
+    TaskID = (uint8_t)t;
     snprintf(ack, sizeof(ack), "OK task %d\r\n", (int)TaskID);
     BT_Ack(ack);
   }
