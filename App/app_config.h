@@ -26,6 +26,18 @@
 #define ANGLE_CENTER_OFFSET   0.4f    // 【实测】机械中心角（度）：12-14 车自寻平衡点 A≈+0.4，offset 0.8-0.4=0.4
 #define FALL_ANGLE_LIMIT      50.0f   // 倒地保护角度（度），超过则停机
 
+/* ===================== IMU 松动/异常检测（v2.5）===================== */
+/* MPU6050 松动时可能：I2C 偶发失败、角度跳动、振动噪声。
+   读失败连续 IMU_ERR_LIMIT 拍（10ms/拍）→ ImuFaultFlag=1 并硬停；
+   加速度模长异常或相邻角度跳变 → ImuNoisyFlag=1（冻结慢自整定，不硬停）。
+   这些阈值先按保守初值，实车可用遥测观察后调整。 */
+#define IMU_ERR_LIMIT         5       // 连续读失败 5×10ms=50ms → 判定故障
+#define IMU_ACCEL_MIN_G       0.50f   // 加速度模长合法下限（g），±2g 量程 1g≈16384 LSB
+#define IMU_ACCEL_MAX_G       1.50f   // 加速度模长合法上限（g）
+#define IMU_ANGLE_JUMP_DEG    5.0f    // 10ms 内角度跳变超过此值 → 噪声标志（5°/10ms=500°/s）
+#define IMU_GYRO_NOISY_DPS    250.0f  // 陀螺角速度超过此值（快速甩动/振动）→ 噪声标志，冻结慢自整定
+#define IMU_NOISY_HOLD        5       // 触发后保持 5×10ms=50ms
+
 /* ===================== 电机 / 编码器（25GA370，按你实物填）===================== */
 #define ENC_LINES             13.0f   // 【实测】编码器线数（电机尾部磁铁一圈的脉冲基数）
 #define ENC_QUAD              4.0f    // 编码器 4 倍频
@@ -63,6 +75,25 @@
 #define SPEED_BRAKE_DB        0.3f   // v2.0 分段刹车死区：速度误差≤0.3转/s 时刹车不插手（站立区安静）
 #define SPEED_BRAKE_KP        3.0f   // v2.1 4→3：配合平滑判定，点头更柔和
 #define SPEED_TARGET_RAMP     0.05f  // 目标速度斜坡：每50ms最多变化0.05转/s（=1转/s²加速度指令）
+#define SPEED_STOP_RAMP       0.05f  // 受控停车斜坡：命令为0时每50ms最多降0.05转/s（1转/s²）
+                                      // 与物理组仿真一致；保留斜坡，不直接清 Target 造成急刹
+
+/* ===================== 重心/配平慢速自整定（v2.5） =====================
+   固定零点/固定 offset 对重心变化无适应：纯 P 速度环必须靠稳态速度误差换取配平角，
+   电池一挪方向就会从“前冲”变“后冲”。这里新增 s_angleTrim 慢偏置（度），
+   只在零速命令且不饱和、IMU 正常、角度不大时慢慢学，叠加到角度目标上。
+   不恢复旧 SPEED_KI（历史 0.1 泄漏积分曾极限环），它是独立、限幅、慢速的配平补偿。
+   安全：默认开启；[trim,0] 关闭学习并在运行中缓慢回零，[trim,1] 重新开启；
+   停机时 [trim,0] 立即清零；重新示教零点也会清零。 */
+#define SPEED_TRIM_ENABLE      1       // 1=默认开启慢自整定（可随时 [trim,0] 关）
+#define SPEED_TRIM_KI          0.05f   // deg / (rev/s) / 50ms 更新
+#define SPEED_TRIM_RATE        0.015f  // 每 50ms 最多变化 0.015°（=0.3°/s，很慢）
+#define SPEED_TRIM_MAX         2.5f    // 偏置限幅（度），覆盖 ±1~2° 重心偏置并留余量
+#define SPEED_TRIM_DEADBAND    0.08f   // 速度误差死区（rev/s），小抖动不学
+#define SPEED_TRIM_E_MAX       1.0f    // 误差超过此值（大瞬态）不学
+#define SPEED_TRIM_OUT_GUARD   5.7f    // 速度环输出接近 ±6° 饱和时不学（抗饱和）
+#define SPEED_TRIM_ANGLE_MAX   15.0f   // 车身倾角超过此值（可能正在倒）不学
+#define SPEED_TRIM_ZERO_RATE   0.05f   // 关闭自整定时每 50ms 最多回零 0.05°（1°/s），避免阶跃带倒
 
 /* 前进起步助推（v2.4）：静摩擦/电机死区偶尔让起步时 1~2° 的倾角指令不够，
    表现为原地平衡不滚、手推一下才开始匀速走。收到 go 的瞬间额外加一份前倾角，
@@ -120,11 +151,16 @@
 #define BAT_LOW_VOLT          9.6f    // 低压报警阈值（3S 锂电，单节 3.2V 就要回充电）
 #define BAT_FULL_VOLT         12.6f
 
-/* ===================== 蓝牙速度遥测（v2.3）===================== */
-/* 收到 [go,...] 指令后开始发送，收到 [stop] 后停止；期间每 BT_TELEM_PERIOD_MS 发一帧：
-   T:毫秒时间戳,V:平均速度(转/秒),A:倾角(度),F:RunFlag FallFlag
-   例：T:12345,V:+0.62,A:+3.1,F:10  —— 平时不占蓝牙带宽 */
+/* ===================== 蓝牙速度遥测（v2.3，v2.5 扩展）===================== */
+/* 收到 [go,...] 后开始每 BT_TELEM_PERIOD_MS 发一帧；[stop] 后再保持 BT_TELEM_STOP_HOLD_MS
+   后自动关（[telem,1] 手动常开，[telem,0] 关闭）。帧格式：
+   T:毫秒时间戳,V:平均速度(转/秒),A:倾角(度),S:斜坡后速度目标(转/秒),
+   C:角度目标(度),P:平均PWM,F:RunFlag FallFlag,I:ImuFault ImuNoisy,
+   B:慢自整定偏置(度),Z:trim启用 trim顶限幅
+   例：T:12345,V:+0.62,A:+3.1,S:+0.50,C:+1.2,P:+45,F:10,I:00,B:+0.00,Z:10 */
 #define BT_TELEM_PERIOD_MS    200     // 遥测周期 ms（5Hz）
-#define BT_TELEM_TX_TIMEOUT   100     // 发送超时 ms（9600 波特下 37 字节约 39ms）
+#define BT_TELEM_TX_TIMEOUT   150     // 发送超时 ms（9600 波特下帧变长约 70 字节约 73ms）
+#define BT_TELEM_STOP_HOLD_MS 2000    // 收到 stop 后继续发遥测 2s，便于观察减速/反向/回零过程
+                                      // [telem,1] 手动常开，[telem,0] 关闭
 
 #endif /* __APP_CONFIG_H */

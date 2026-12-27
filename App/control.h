@@ -11,6 +11,8 @@
 /* 运行状态（v2.2：中断/主循环共享，加 volatile） */
 extern volatile uint8_t  RunFlag;        // 1=PID运行 0=停止
 extern volatile uint8_t  FallFlag;       // 1=倒地
+extern volatile uint8_t  ImuFaultFlag;   // v2.5：IMU 连续读失败，已硬停
+extern volatile uint8_t  ImuNoisyFlag;   // v2.5：IMU 加速度/角度异常（仅冻结慢自整定）
 
 /* 姿态 */
 extern float Angle;             // 互补滤波后的俯仰角（度）
@@ -49,16 +51,22 @@ extern volatile uint8_t    TaskID;        // 当前任务 1~4
 extern volatile uint8_t    VertexCount;   // 已过的顶点数
 
 void Control_Init(void);        // 上电初始化（给 PID 装初值）
-void Control_GyroCalibrate(void); // 陀螺仪零偏自动标定（调用期间车必须静止，约 1 秒）
-void Control_AngleTeachZero(void); // 角度零点一键示教（K1 长按，手扶平衡点静止 1 秒）
+uint8_t Control_GyroCalibrate(void); // 陀螺仪零偏自动标定（静止约 1 秒）；返回 1=成功
+uint8_t Control_AngleTeachZero(void); // 角度零点一键示教（K1 长按，手扶平衡点静止 1 秒）；1=成功
 float Control_GetZeroTrim(void);   // 读取当前示教零点补偿值（OLED 显示用）
 void Control_Start(void);       // 启动（清 PID + RunFlag=1）
 void Control_Stop(void);        // 停止（RunFlag=0，电机停）
 void Control_Loop(void);        // 1ms 调用一次（在 TIM6 中断回调里）
 
 /* 遥控（蓝牙） */
-void Control_SetSpeedTarget(float t); // 速度目标（转/秒），正=前进 负=后退
+float Control_SetSpeedTarget(float t); // 速度目标（转/秒），正=前进 负=后退；返回实际限幅后的值
 void Control_SetSteer(int16_t d);     // 转向差速偏移，正/负=左右
 void Control_StopMove(void);          // 停车：速度目标与转向清零
+
+/* v2.5 重心/配平慢速自整定 */
+float   Control_GetAngleTrim(void);     // 当前配平偏置（度）
+uint8_t Control_GetTrimEnabled(void);   // 是否启用
+uint8_t Control_GetTrimClamped(void);   // 是否顶到限幅
+void    Control_SetTrimEnable(uint8_t en); // 1=开启并清零重学，0=关闭并清零
 
 #endif
