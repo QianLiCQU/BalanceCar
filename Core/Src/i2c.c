@@ -63,3 +63,48 @@ void MX_I2C_Init(void)
   hi2c2.Init.NoStretchMode   = I2C_NOSTRETCH_DISABLE;
   if (HAL_I2C_Init(&hi2c2) != HAL_OK) { Error_Handler(); }
 }
+
+/* 循迹模块 I2C2 异常时的总线恢复：
+ * 从机若在传输中途卡住并拉住 SDA/SCL，HAL 的 I2C 会一直等 BUSY 直到超时。
+ * 这里把 PB10/PB11 临时切成开漏 GPIO，发 9 个 SCL 脉冲 + 一个 STOP，
+ * 再把引脚切回 I2C2 复用并重置 I2C2 外设。只碰 I2C2，不影响 I2C1(MPU6050)。 */
+void I2C2_BusRecover(void)
+{
+  GPIO_InitTypeDef gi = {0};
+
+  HAL_I2C_DeInit(&hi2c2);              /* 关 I2C2 外设，释放对 PB10/PB11 的控制 */
+
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10 | GPIO_PIN_11, GPIO_PIN_SET);
+  gi.Pin   = GPIO_PIN_10 | GPIO_PIN_11;
+  gi.Mode  = GPIO_MODE_OUTPUT_OD;
+  gi.Pull  = GPIO_PULLUP;
+  gi.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+  HAL_GPIO_Init(GPIOB, &gi);
+
+  /* 9 个时钟脉冲：让卡在半字节的从机把 SDA 放掉 */
+  for (uint8_t i = 0; i < 9; i++)
+  {
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10, GPIO_PIN_RESET);
+    HAL_Delay(1);
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10, GPIO_PIN_SET);
+    HAL_Delay(1);
+  }
+
+  /* 补一个 STOP：SCL 高时 SDA 由低变高 */
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_10, GPIO_PIN_SET);
+  HAL_Delay(1);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_11, GPIO_PIN_RESET);
+  HAL_Delay(1);
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_11, GPIO_PIN_SET);
+  HAL_Delay(1);
+
+  /* 还原为 I2C2 开漏复用功能 */
+  gi.Mode      = GPIO_MODE_AF_OD;
+  gi.Pull      = GPIO_PULLUP;
+  gi.Speed     = GPIO_SPEED_FREQ_VERY_HIGH;
+  gi.Alternate = GPIO_AF4_I2C2;
+  HAL_GPIO_Init(GPIOB, &gi);
+
+  HAL_I2C_Init(&hi2c2);
+}

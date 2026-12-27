@@ -21,6 +21,7 @@ extern uint8_t TrackErrC;        // I2C 错误位图（1=BERR 2=ARLO 4=AF 32=TIM
 
 void    Tracking_Init(void);
 void    Tracking_Update(void);   // 读 5 路，刷新 TrackSensor[]
+uint8_t Tracking_IsOnline(void); // 模块是否在线（I2C 有应答且近期读取成功）
 float   Tracking_GetError(void); // 加权偏差：负=线偏左，正=线偏右
 uint8_t Tracking_IsCross(void);  // 路口/顶点特征：≥VERTEX_CROSS_MIN 路同时压线
 

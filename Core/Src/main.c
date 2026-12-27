@@ -181,14 +181,11 @@ int main(void)
       /* 第三行：左右 PWM 输出 + 运行/倒地标志（编码器寄存器已验证，功成身退） */
       OLED_Printf(0, 32, "P:%+4d/%+4d F%d%d",
                   (int)LeftPWM, (int)RightPWM, (int)RunFlag, (int)FallFlag);
-      /* 第二行：TIM2 计数器 / 四根引脚电平 / TIM3 计数器 */
-      OLED_Printf(0, 48, "C1:%05d L%d%d%d%d C2:%05d",
-                  (int)(TIM2->CNT & 0xFFFF),
-                  (GPIOA->IDR & GPIO_PIN_15) ? 1 : 0,   /* 左 A */
-                  (GPIOA->IDR & GPIO_PIN_1)  ? 1 : 0,   /* 左 B */
-                  (GPIOA->IDR & GPIO_PIN_6)  ? 1 : 0,   /* 右 A */
-                  (GPIOA->IDR & GPIO_PIN_7)  ? 1 : 0,   /* 右 B */
-                  (int)(TIM3->CNT & 0xFFFF));
+      /* 第四行：循迹状态（v2.5 循迹接入调试用，替代原编码器 C1/L/C2 显示） */
+      if (Tracking_IsOnline())
+        OLED_Printf(0, 48, "TRK:ON D%02X E%d", TrackDigital, TrackErr);
+      else
+        OLED_Printf(0, 48, "TRK:OFF E%d C%02X", TrackErr, TrackErrC);
       OLED_Update();
     }
 

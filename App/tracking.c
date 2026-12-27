@@ -5,18 +5,6 @@
  * 2026-11-28 外包重画版：板上 J_TRACK1 是 4 针 I2C（5V/GND/SDA/SCL），
  * SDA=PB11、SCL=PB10（I2C2），所以默认走 I2C2，不再读 PC0~PC4 的 S0~S4。
  *
- * ⚠️ 模块的 I2C 地址和数据寄存器到货后按手册填（见下面的 TRACK_I2C_ADDR / TRACK_DATA_REG）。
- *    若你买的是「5 路独立数字输出」模块：把 TRACK_USE_I2C 改成 0，S0~S4 飞线到空闲 IO，
- *    并在 CubeMX 里给这 5 个脚起 S0~S4 的 Label。
- */
-#include "tracking.h"
-#include "app_config.h"
-#include "main.h"               // CubeMX 引脚宏
-#include "i2c.h"                // CubeMX 生成，含 hi2c2
-
-extern I2C_HandleTypeDef hi2c2;
-
-/* ===== 循迹模块接口配置 =====
  * 型号：emakefun 五路灰度循迹 V3.0（丝印 TK50 / V1.1 / 0x50+），I2C 地址 0x50
  * 官方库 five_line_tracker_v3 的真实寄存器表：
  *   0x00  Device ID       (1 字节，只读)
@@ -26,45 +14,97 @@ extern I2C_HandleTypeDef hi2c2;
  *   0x1C  高阈值          (10 字节)
  *   0x26  低阈值          (10 字节)
  * 读法：先写寄存器地址并发 STOP，再单独发起一次读——与官方 Wire 写法一致。
+ *
+ * v2.5 防卡死：
+ *   模块未接/I2C 线被拉死时，原代码每 40 圈主循环就做 4 次 100ms 阻塞 I2C，
+ *   主循环几乎全卡在 HAL 里，表现为 LED1 不亮、按键没反应、OLED 不刷新。
+ *   现在：超时缩到 4ms；开机探活失败/连续 3 次读失败就标记离线，之后每秒只
+ *   用一次短超时重新探活；总线真的被拉死时用 9 个 SCL 脉冲恢复。
+ *   这样即使模块接错/协议不兼容，车也不会再被循迹拖死。
  */
-#define TRACK_USE_I2C     1              // 1=I2C2（本板默认）；0=5 路数字 GPIO
-#define TRACK_I2C_ADDR   (0x50 << 1)     // 扫描实测：I2C2 上只有 0x50 应答
-#define TRACK_REG_ANALOG 0x10            // 五路模拟值起始
-#define TRACK_REG_DIGITAL 0x1A           // 五路数字状态
-#define TRACK_BLACK_TH   600             // 数字寄存器读不到时，用模拟值自己判黑的阈值
+#include "tracking.h"
+#include "app_config.h"
+#include "main.h"               // CubeMX 引脚宏
+#include "i2c.h"                // CubeMX 生成，含 hi2c2
+
+extern I2C_HandleTypeDef hi2c2;
+
+#define TRACK_USE_I2C        1
+#define TRACK_I2C_ADDR       (0x50 << 1)   // 7bit 地址 0x50
+#define TRACK_REG_ANALOG     0x10          // 五路模拟值起始
+#define TRACK_REG_DIGITAL    0x1A          // 五路数字状态
+#define TRACK_BLACK_TH       600           // 数字寄存器读不到时，用模拟值自己判黑的阈值
+#define TRACK_I2C_TIMEOUT_MS 4             // 单次 I2C 超时（100kHz 读 10 字节约 1ms）
+#define TRACK_FAIL_LIMIT     3             // 连续失败几次判定离线
+#define TRACK_RETRY_MS       1000          // 离线后每隔多久重新探活
 
 volatile uint8_t TrackSensor[5] = {0};
 uint16_t TrackAnalog[5] = {0};           // 五路模拟值 0~1023（越大越黑）
 uint8_t TrackBuf[10] = {0};              // 最近一次读到的 10 个原始字节
 uint8_t TrackDigital = 0;                // 0x1A 数字状态原始字节
 uint8_t TrackAnOK  = 0;                  // 模拟值是否读取成功
-uint8_t TrackRaw  = 0xEE;                // 保留：最近数字状态（调试显示）
+uint8_t TrackRaw  = 0xEE;                // 调试显示：Device ID（探活时写入）
 uint8_t TrackRaw2 = 0xEE;                // 保留
-uint8_t TrackOK   = 0;
-uint8_t TrackOK2  = 0;
+uint8_t TrackOK   = 0;                   // 数字寄存器是否读取成功
+uint8_t TrackOK2  = 0;                   // 保留
 uint8_t TrackErr  = 0xFF;                // HAL 返回码：0=OK 1=ERROR 2=BUSY 3=TIMEOUT
 uint8_t TrackErrC = 0xFF;                // hi2c2.ErrorCode 低 8 位
+
+static uint8_t  s_online   = 0;          // 模块是否在线
+static uint8_t  s_failCnt  = 0;          // 连续读失败计数
+static uint32_t s_retryTick = 0;         // 上次探活时间
 
 /* 5 路权重（左负右正），可在 app_config.h 改 */
 static const float w[5] = {TRACK_W0, TRACK_W1, TRACK_W2, TRACK_W3, TRACK_W4};
 
+static void Track_SaveErr(uint8_t st)
+{
+    TrackErr  = st;
+    TrackErrC = (uint8_t)(hi2c2.ErrorCode & 0xFF);
+    hi2c2.ErrorCode = HAL_I2C_ERROR_NONE;
+}
+
+static uint8_t Track_BusBroken(void)
+{
+    return (TrackErr == HAL_TIMEOUT) ||
+           ((TrackErrC & (HAL_I2C_ERROR_TIMEOUT | HAL_I2C_ERROR_BERR)) != 0);
+}
+
+/* 短超时探活：读 Device ID(0x00)，有应答就算在线 */
+static uint8_t Track_Probe(void)
+{
+    uint8_t reg = 0x00, val = 0;
+    HAL_StatusTypeDef st;
+
+    st = HAL_I2C_Master_Transmit(&hi2c2, TRACK_I2C_ADDR, &reg, 1, TRACK_I2C_TIMEOUT_MS);
+    if (st != HAL_OK) { Track_SaveErr((uint8_t)st); return 0; }
+
+    st = HAL_I2C_Master_Receive(&hi2c2, TRACK_I2C_ADDR, &val, 1, TRACK_I2C_TIMEOUT_MS);
+    if (st != HAL_OK) { Track_SaveErr((uint8_t)st); return 0; }
+
+    TrackRaw = val;
+    TrackErr = HAL_OK;
+    TrackErrC = 0;
+    return 1;
+}
+
 void Tracking_Init(void)
 {
     /* I2C2 由 CubeMX 的 MX_I2C2_Init() 初始化。
-       这里只做一次"探活"：读 Device ID(0x00) 和固件版本(0x01)，
-       顺便确认模块真的在这条总线上。阈值用出厂默认，不写。 */
+       这里只做一次"探活"：读 Device ID(0x00)，确认模块是否在这条总线上。
+       失败不阻塞初始化，主循环每秒会再试。 */
 #if TRACK_USE_I2C
-    uint8_t reg, val;
-
-    reg = 0x00;                                   /* Device ID */
-    if (HAL_I2C_Master_Transmit(&hi2c2, TRACK_I2C_ADDR, &reg, 1, 100) == HAL_OK &&
-        HAL_I2C_Master_Receive (&hi2c2, TRACK_I2C_ADDR, &val, 1, 100) == HAL_OK)
-        TrackRaw = val;                           /* 调试显示用 */
-
-    reg = 0x01;                                   /* 固件版本 */
-    if (HAL_I2C_Master_Transmit(&hi2c2, TRACK_I2C_ADDR, &reg, 1, 100) == HAL_OK &&
-        HAL_I2C_Master_Receive (&hi2c2, TRACK_I2C_ADDR, &val, 1, 100) == HAL_OK)
-        TrackRaw2 = val;
+    s_retryTick = HAL_GetTick();
+    s_failCnt = 0;
+    if (Track_Probe())
+    {
+        s_online = 1;
+    }
+    else
+    {
+        s_online = 0;
+        if (Track_BusBroken()) { I2C2_BusRecover(); }
+    }
 #endif
 }
 
@@ -72,20 +112,23 @@ void Tracking_Init(void)
 static void ReadRaw(void)
 {
 #if TRACK_USE_I2C
-    uint8_t reg;
+    uint8_t reg, st1, st2;
     uint8_t buf[10];
-    uint8_t st1, st2;
 
     /* ---- 1) 五路模拟值：0x10 起 10 字节，小端（低字节在前） ---- */
     reg = TRACK_REG_ANALOG;
-    st1 = HAL_I2C_Master_Transmit(&hi2c2, TRACK_I2C_ADDR, &reg, 1, 100);
-    HAL_Delay(2);                       /* 给模块固件留出装填数据的时间 */
-    st2 = HAL_I2C_Master_Receive (&hi2c2, TRACK_I2C_ADDR, buf, 10, 100);
+    st1 = (uint8_t)HAL_I2C_Master_Transmit(&hi2c2, TRACK_I2C_ADDR, &reg, 1, TRACK_I2C_TIMEOUT_MS);
+    if (st1 == HAL_OK)
+    {
+        HAL_Delay(2);                       /* 给模块固件留出装填数据的时间 */
+        st2 = (uint8_t)HAL_I2C_Master_Receive(&hi2c2, TRACK_I2C_ADDR, buf, 10, TRACK_I2C_TIMEOUT_MS);
+    }
+    else
+    {
+        st2 = st1;
+    }
 
-    TrackErr  = (st1 != HAL_OK) ? st1 : st2;
-    TrackErrC = (uint8_t)(hi2c2.ErrorCode & 0xFF);
-    hi2c2.ErrorCode = HAL_I2C_ERROR_NONE;
-
+    TrackAnOK = 0;
     if (st1 == HAL_OK && st2 == HAL_OK)
     {
         for (uint8_t i = 0; i < 5; i++)
@@ -94,20 +137,32 @@ static void ReadRaw(void)
             TrackBuf[i]    = buf[2*i];
         }
         TrackAnOK = 1;
+        TrackErr = HAL_OK;
+        TrackErrC = 0;
     }
     else
     {
-        TrackAnOK = 0;
+        Track_SaveErr((st1 != HAL_OK) ? st1 : st2);
     }
 
     /* ---- 2) 五路数字状态：0x1A，1 字节，bit0~4，0=压黑线 ---- */
     reg = TRACK_REG_DIGITAL;
-    st1 = HAL_I2C_Master_Transmit(&hi2c2, TRACK_I2C_ADDR, &reg, 1, 100);
-    HAL_Delay(2);
-    st2 = HAL_I2C_Master_Receive (&hi2c2, TRACK_I2C_ADDR, &TrackDigital, 1, 100);
+    st1 = (uint8_t)HAL_I2C_Master_Transmit(&hi2c2, TRACK_I2C_ADDR, &reg, 1, TRACK_I2C_TIMEOUT_MS);
+    if (st1 == HAL_OK)
+    {
+        HAL_Delay(2);
+        st2 = (uint8_t)HAL_I2C_Master_Receive(&hi2c2, TRACK_I2C_ADDR, &TrackDigital, 1, TRACK_I2C_TIMEOUT_MS);
+    }
+    else
+    {
+        st2 = st1;
+    }
+
     if (st1 == HAL_OK && st2 == HAL_OK)
     {
         TrackOK = 1;
+        TrackErr = HAL_OK;
+        TrackErrC = 0;
         TrackRaw = TrackDigital;
         for (uint8_t i = 0; i < 5; i++)
             TrackSensor[i] = ((TrackDigital >> i) & 0x01) ? 0 : 1;
@@ -115,6 +170,7 @@ static void ReadRaw(void)
     else
     {
         TrackOK = 0;
+        Track_SaveErr((st1 != HAL_OK) ? st1 : st2);
         if (TrackAnOK)
         {
             /* 数字寄存器读不到就用模拟值自己判 */
@@ -123,7 +179,22 @@ static void ReadRaw(void)
         }
     }
 
-    /* 读失败就保持上次值，避免 50ms 环里一次通信失败就丢线 */
+    /* ---- 3) 在线状态维护：两种都失败才算一次失败 ---- */
+    if (TrackAnOK || TrackOK)
+    {
+        s_failCnt = 0;
+    }
+    else
+    {
+        if (++s_failCnt >= TRACK_FAIL_LIMIT)
+        {
+            s_online   = 0;
+            s_failCnt  = 0;
+            s_retryTick = HAL_GetTick();
+            if (Track_BusBroken()) { I2C2_BusRecover(); }
+        }
+    }
+    /* 读失败保持上次 TrackSensor，避免一次通信失败就丢线 */
 #else
     TrackSensor[0] = (HAL_GPIO_ReadPin(S0_GPIO_Port, S0_Pin) == TRACK_BLACK_LEVEL) ? 1 : 0;
     TrackSensor[1] = (HAL_GPIO_ReadPin(S1_GPIO_Port, S1_Pin) == TRACK_BLACK_LEVEL) ? 1 : 0;
@@ -135,7 +206,35 @@ static void ReadRaw(void)
 
 void Tracking_Update(void)
 {
+#if TRACK_USE_I2C
+    if (!s_online)
+    {
+        uint32_t now = HAL_GetTick();
+        if ((now - s_retryTick) < TRACK_RETRY_MS) { return; }
+
+        s_retryTick = now;
+        if (Track_Probe())
+        {
+            s_online = 1;
+            s_failCnt = 0;
+            TrackOK = 0;
+            TrackAnOK = 0;
+        }
+        else if (Track_BusBroken())
+        {
+            I2C2_BusRecover();
+        }
+        return;
+    }
     ReadRaw();
+#else
+    ReadRaw();
+#endif
+}
+
+uint8_t Tracking_IsOnline(void)
+{
+    return s_online;
 }
 
 /* 加权偏差：仅统计压线的路；都没压线则保持上次偏差（防冲出时丢方向） */
