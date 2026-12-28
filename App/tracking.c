@@ -237,17 +237,28 @@ uint8_t Tracking_IsOnline(void)
     return s_online;
 }
 
-/* 加权偏差：仅统计压线的路；都没压线则保持上次偏差（防冲出时丢方向） */
+/* v2.7：五路压黑位图（bit0=最左 ... bit4=最右，1=压黑线）。
+   控制环先用它判断“当前是否真的压线”，再决定用偏差还是进入丢线保护。 */
+uint8_t Tracking_GetMask(void)
+{
+    uint8_t m = 0;
+    for (uint8_t i = 0; i < 5; i++)
+    {
+        if (TrackSensor[i]) { m |= (uint8_t)(1u << i); }
+    }
+    return m;
+}
+
+/* 加权偏差：仅统计压线的路；没有一路压线时返回 0（是否丢线由 Tracking_GetMask 判断）。
+   v2.7：去掉原来的 static lastErr——ISR 的控制环和主循环 OLED 都在调用，纯函数避免共享状态。 */
 float Tracking_GetError(void)
 {
     float sum = 0, cnt = 0;
-    static float lastErr = 0;
     for (uint8_t i = 0; i < 5; i++)
     {
         if (TrackSensor[i]) { sum += w[i]; cnt += 1.0f; }
     }
-    if (cnt > 0) lastErr = sum / cnt;
-    return lastErr;
+    return (cnt > 0.0f) ? (sum / cnt) : 0.0f;
 }
 
 /* 路口/顶点特征：≥VERTEX_CROSS_MIN 路同时压黑线（十字路口会一片黑） */

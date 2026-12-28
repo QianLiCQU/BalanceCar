@@ -75,6 +75,12 @@ static volatile uint8_t s_trimReq = 0;    /* 0=无 1=开启 2=关闭（运行中
 static volatile uint8_t s_trimZeroing = 0; /* 1=关闭后正在把偏置渐退回 0 */
 static uint8_t          s_trimSettle = 0;  /* v2.6：零速目标+实际目标回零后的稳定拍数（50ms/拍） */
 
+/* v2.7 循迹模式状态（默认关；请求位由 100ms 分支统一处理） */
+static volatile uint8_t s_trackEnabled = TRACK_ENABLE_DEFAULT;
+static volatile uint8_t s_trackReq = 0;    /* 0=无 1=开启 2=关闭 */
+static uint8_t          s_trackLostTicks = 0;
+static volatile uint8_t s_trackLostStopDone = 0;
+
 /* ---------------- 零点掉电保存（内部 Flash 最后一扇区） ----------------
    STM32F407ZGT6 = 1MB Flash，扇区 11 起始 0x080E0000（128KB），
    本工程代码仅 ~30KB（扇区 0~1），扇区 11 闲置，拿来存零点。
@@ -162,13 +168,27 @@ void Control_SetTrimEnable(uint8_t en)
     s_trimReq = en ? 1u : 2u;
 }
 
+/** v2.7：开启/关闭循迹模式。只置请求位，由 100ms 循迹分支统一复位 PID 状态。 */
+void Control_SetTrackEnable(uint8_t en)
+{
+    s_trackReq = en ? 1u : 2u;
+}
+
+uint8_t Control_GetTrackEnabled(void)
+{
+    return s_trackEnabled;
+}
+
 /** 遥控：设定速度指令（转/秒），正=前进 负=后退，自动限幅 ±3。
  *  写入 s_speedCmd，由速度环每拍斜坡逼近，指令不直接突变速度环目标 */
 float Control_SetSpeedTarget(float t)
 {
+    float lim = SPEED_CMD_MAX;          /* 遥控通用限幅 ±3 转/秒 */
     if (!isfinite(t)) { t = 0.0f; }     /* v2.5：NaN/Inf 不接受；NaN 当作停车 */
-    if (t >  3.0f) { t =  3.0f; }
-    if (t < -3.0f) { t = -3.0f; }
+    if (fabsf(t) > 0.05f) { s_trackLostStopDone = 0; }  /* v2.7：新 go 指令允许在丢线时再触发一次受控停车 */
+    if (s_trackEnabled && lim > TRACK_SPEED_MAX) { lim = TRACK_SPEED_MAX; }  /* v2.7：循迹模式压低速度上限 */
+    if (t >  lim) { t =  lim; }
+    if (t < -lim) { t = -lim; }
     s_speedCmd = t;
     return t;                           /* 返回实际限幅值，蓝牙回显不再骗人 */
 }
@@ -334,6 +354,10 @@ void Control_Init(void)
     s_trimReq = 0;
     s_trimZeroing = 0;
     s_trimSettle = 0;
+    s_trackEnabled = TRACK_ENABLE_DEFAULT;
+    s_trackReq = 0;
+    s_trackLostTicks = 0;
+    s_trackLostStopDone = 0;
     RunFlag = 0;  CarState = CAR_IDLE;
 }
 
@@ -342,6 +366,8 @@ void Control_Start(void)
     if (ImuInitFailFlag) { return; }    /* v2.6：开机 MPU 初始化/标定失败时禁止启动，复位后再试 */
     s_stopMoveReq = 0;
     s_trimSettle = 0;
+    s_trackLostTicks = 0;
+    s_trackLostStopDone = 0;
     PID_Init(&AnglePID);  PID_Init(&SpeedPID);  PID_Init(&TrackPID);
     Odometer = 0;  Yaw = 0;  VertexCount = 0;  FallFlag = 0;
     lastVertexOdometer = -10000.0f;
@@ -364,6 +390,8 @@ void Control_Stop(void)
     if (CarState != CAR_DONE) { CarState = CAR_IDLE; }
     s_stopMoveReq = 0;
     s_trimSettle = 0;
+    s_trackLostTicks = 0;
+    s_trackLostStopDone = 0;
     s_speedCmd = 0.0f;  s_steerPWM = 0;
     s_speedFilt = 0.0f;  s_startKick = 0;  s_startKickTicks = 0;  s_speedCmdLast = 0.0f;
     SpeedPID.Target = 0.0f;  SpeedPID.Out = 0.0f;  SpeedPID.ErrorInt = 0.0f;
@@ -764,12 +792,73 @@ void Control_Loop(void)
     {
         cntTrack = 0;
 
+        /* v2.7：蓝牙 [line,1/0] 请求在这里统一生效，复位 PID 状态避免切换冲击 */
+        if (s_trackReq == 1u)
+        {
+            s_trackReq = 0;
+            s_trackEnabled = 1;
+            PID_Init(&TrackPID);
+            s_trackLostTicks = 0;
+            s_trackLostStopDone = 0;
+        }
+        else if (s_trackReq == 2u)
+        {
+            s_trackReq = 0;
+            s_trackEnabled = 0;
+            PID_Init(&TrackPID);
+            s_trackLostTicks = 0;
+            s_trackLostStopDone = 0;
+            DifPWM = s_steerPWM;        /* 关闭循迹：仅保留手动转向差速 */
+        }
+
         if (RunFlag)
         {
-            /* 循迹环 → 差速（左右），叠加遥控转向偏移 */
-            TrackPID.Actual = Tracking_GetError();
-            PID_Update(&TrackPID);
-            DifPWM = (int16_t)(TrackPID.Out * TRACK_DIFF_SIGN) + s_steerPWM;
+            if (!s_trackEnabled)
+            {
+                /* v2.7：循迹关闭时完全旁路，保持 v2.6 手动前进/后退/转弯行为 */
+                TrackPID.Out = 0.0f;
+                DifPWM = s_steerPWM;
+                s_trackLostTicks = 0;
+                s_trackLostStopDone = 0;
+            }
+            else
+            {
+                uint8_t mask = Tracking_IsOnline() ? Tracking_GetMask() : 0u;
+
+                if (mask != 0u)
+                {
+                    /* 至少一路压到黑线：正常循迹差速 */
+                    s_trackLostTicks = 0;
+                    s_trackLostStopDone = 0;
+                    TrackPID.Actual = Tracking_GetError();
+                    PID_Update(&TrackPID);
+
+                    {
+                        float d = TrackPID.Out * TRACK_DIFF_SIGN;
+                        if (d > TRACK_OUT_MAX) { d = TRACK_OUT_MAX; }
+                        if (d < TRACK_OUT_MIN) { d = TRACK_OUT_MIN; }
+                        d += (float)s_steerPWM;          /* 叠加手动 turn 微调 */
+                        if (d > TRACK_OUT_MAX) { d = TRACK_OUT_MAX; }
+                        if (d < TRACK_OUT_MIN) { d = TRACK_OUT_MIN; }
+                        DifPWM = (int16_t)d;
+                    }
+                }
+                else
+                {
+                    /* 丢线/模块离线：立即撤掉循迹差速（只留手动转向），连续丢线达阈值后受控停车 */
+                    PID_Init(&TrackPID);                 /* 清 PID 状态，重新压线时无微分冲击 */
+                    DifPWM = s_steerPWM;
+                    if (s_trackLostTicks < 250) { s_trackLostTicks++; }
+                    if (s_trackLostTicks >= TRACK_LOST_STOP_TICKS)
+                    {
+                        if (!s_trackLostStopDone)
+                        {
+                            Control_StopMove();          /* 只置受控停车请求，保持直立 */
+                            s_trackLostStopDone = 1;
+                        }
+                    }
+                }
+            }
         }
     }
 }

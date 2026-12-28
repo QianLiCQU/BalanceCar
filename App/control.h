@@ -70,4 +70,8 @@ uint8_t Control_GetTrimEnabled(void);   // 是否启用
 uint8_t Control_GetTrimClamped(void);   // 是否顶到限幅
 void    Control_SetTrimEnable(uint8_t en); // 1=开启（运行中保留偏置，停机时清零重学）；0=关闭并渐退回零
 
+/* v2.7 循迹模式（默认关；[line,1] 开 / [line,0] 关） */
+void    Control_SetTrackEnable(uint8_t en); // 1=启用差速循迹，0=旁路循迹（仅保留手动 turn）
+uint8_t Control_GetTrackEnabled(void);      // 当前是否启用循迹
+
 #endif

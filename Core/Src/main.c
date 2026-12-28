@@ -36,6 +36,7 @@
 static uint8_t  oledDiv  = 0;
 static uint16_t batDiv   = 0;
 static float    batVolt  = 12.0f;
+static uint32_t trackTick = 0;   /* v2.7：灰度采样节拍（独立于 OLED/BT 阻塞） */
 /* v2.6 遥测开关（继承 PR #1）：
    - 收到 go：开；收到 stop：再保持 BT_TELEM_STOP_HOLD_MS（默认 2s）后自动关，
      这样能观察减速/反向过程；
@@ -208,11 +209,21 @@ int main(void)
       }
     }
 
+    /* ---- v2.7：灰度采样独立定时（约 20ms 触发一次，含 I2C 阻塞约 28ms/次），
+               不受 OLED 刷新或蓝牙阻塞影响，给 100ms 循迹环更新鲜的偏差 ---- */
+    {
+      uint32_t nowTick = HAL_GetTick();
+      if ((nowTick - trackTick) >= TRACK_SAMPLE_PERIOD_MS)
+      {
+        trackTick = nowTick;
+        Tracking_Update();
+      }
+    }
+
     /* ---- OLED 降频刷新（约每 40 次主循环）---- */
     if (++oledDiv >= 40)
     {
       oledDiv = 0;
-      Tracking_Update();          /* 真正去 I2C2 读灰度模块（之前漏了这句） */
       OLED_Clear();
       OLED_Printf(0,  0, "A:%+05.1f T:%+04.1f", Angle, AnglePID.Target);
       OLED_Printf(0, 16, "V:%+05.2f S:%+04.2f", AveSpeed, SpeedPID.Target);
@@ -226,6 +237,14 @@ int main(void)
         OLED_ShowString(0, 48, "IMU NOISY/LOOSE");
       else if (Control_GetTrimEnabled() && Control_GetTrimClamped())
         OLED_Printf(0, 48, "TRIM:%+05.2f!", Control_GetAngleTrim());
+      else if (Control_GetTrackEnabled())
+      {
+        /* v2.7：循迹模式显示五位压线位图(十六进制) + 当前加权偏差，布线/调参一眼看清 */
+        if (Tracking_IsOnline())
+          OLED_Printf(0, 48, "TRK:%02X E%+4.1f", Tracking_GetMask(), Tracking_GetError());
+        else
+          OLED_Printf(0, 48, "TRK:OFF E%d C%02X", TrackErr, TrackErrC);
+      }
       else if (Tracking_IsOnline())
         OLED_Printf(0, 48, "TRK:ON D%02X E%d", TrackDigital, TrackErr);
       else
@@ -519,6 +538,14 @@ static void BT_Parse(char *pkt)
     if (d < -40) { d = -40; }
     Control_SetSteer((int16_t)d);
     snprintf(ack, sizeof(ack), "OK turn %d\r\n", d);
+    BT_Ack(ack);
+  }
+  else if ((p = strstr(pkt, "line,")) != NULL)
+  {
+    /* v2.7：[line,1] 开启差速循迹（丢线 300ms 自动受控停车）；[line,0] 关闭，仅保留手动 turn */
+    int en = atoi(p + 5);
+    Control_SetTrackEnable(en ? 1u : 0u);
+    snprintf(ack, sizeof(ack), "OK line %d\r\n", en ? 1 : 0);
     BT_Ack(ack);
   }
   else if ((p = strstr(pkt, "trim,")) != NULL)

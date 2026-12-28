@@ -77,6 +77,7 @@
 #define SPEED_TARGET_RAMP     0.05f  // 目标速度斜坡：每50ms最多变化0.05转/s（=1转/s²加速度指令）
 #define SPEED_STOP_RAMP       0.05f  // 受控停车斜坡：命令为0时每50ms最多降0.05转/s（1转/s²）
                                       // 与物理组仿真一致；保留斜坡，不直接清 Target 造成急刹
+#define SPEED_CMD_MAX         3.0f   // 遥控速度指令通用上限（转/秒）；循迹模式下另受 TRACK_SPEED_MAX 限制
 
 /* ===================== 重心/配平慢速自整定（v2.6） =====================
    固定零点/固定 offset 对重心变化无适应：纯 P 速度环必须靠稳态速度误差换取配平角，
@@ -104,9 +105,12 @@
 #define SPEED_START_KICK_TIMEOUT    20     // 最长助推拍数（50ms/拍 → 1.0s）
 
 /* ===================== 转向/循迹环（差速）===================== */
-/* 用循迹偏差算差速；这里是"循迹纠偏"的小增益环 */
-#define TRACK_KP              0.0f    // 2026-12-17 平衡阶段关闭：残留偏差导致 DifPWM 污染（两轮转速不一致）
-                                    // ⚠️ 调循迹时恢复 4.0 再整定！
+/* 用循迹偏差算差速；这里是"循迹纠偏"的小增益环。
+   v2.7：闭环默认不启用（TRACK_ENABLE_DEFAULT=0），蓝牙 [line,1] 打开、[line,0] 关闭；
+   关闭时 control.c 直接令 DifPWM = s_steerPWM，完全旁路循迹环，手动前进/后退/转弯与 v2.6 相同。 */
+#define TRACK_ENABLE_DEFAULT  0       // v2.7：默认关闭，先保持 v2.6 验证过的手动手感
+#define TRACK_KP              4.0f    // v2.7 循迹初始增益（[line,1] 后生效；可用 [slider,TrackKp,x] 在线调）
+                                      //   历史备注：2026-12-17 平衡阶段曾置 0
 #define TRACK_KI              0.0f    // 位置环不加积分：弯道上会滞后 + 出弯超调
                                       //   且本环已降到 10Hz，积分一旦加上，同样的 Ki 效果是
                                       //   原来 20Hz 时的一半，改频率必须重新整定
@@ -115,10 +119,16 @@
 #define TRACK_OUT_MIN        (-50.0f)
 #define TRACK_INT_MAX         20.0f
 #define TRACK_INT_MIN        (-20.0f)
+#define TRACK_SPEED_MAX       1.5f    // v2.7：循迹模式下 go 速度上限（转/秒，约 0.31m/s），防过快脱线
+#define TRACK_LOST_STOP_TICKS 3       // v2.7：循迹模式连续丢线 3×100ms=300ms → Control_StopMove() 受控停车
+#define TRACK_SAMPLE_PERIOD_MS 20     // v2.7：主循环灰度采样周期（约 28ms/次含 I2C 耗时）
 
-/* 差速方向：control.c 里 AvePWM 取了负号（对齐电机极性），DifPWM 是独立一路，
-   两者符号不一定同向。上车低速试：若循迹越纠越偏（往黑线外侧跑），把这里改成 -1 */
-#define TRACK_DIFF_SIGN       (+1)
+/* 差速方向：control.c 里 AvePWM 取了负号（对齐电机极性），DifPWM 是独立一路。
+   v2.7 按符号链静态推导：
+     线偏右(权重+ → error>0) → 需要右转(左轮快、右轮慢 → DifPWM>0)
+     TrackPID 输入 Target=0、Actual=error>0 → PID 输出 <0 → 必须乘 -1 才得到 DifPWM>0。
+   因此默认 (-1)；若实车低速验证仍越纠越偏（向黑线外侧跑），把这里改回 (+1) 再试。 */
+#define TRACK_DIFF_SIGN       (-1)
 
 /* ===================== PWM 输出 ===================== */
 #define PWM_MAX               100     // 对应 CubeMX 里 ARR=100，占空比 0~100
