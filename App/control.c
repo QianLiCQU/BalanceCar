@@ -824,10 +824,15 @@ void Control_Loop(void)
             else
             {
                 uint8_t mask = Tracking_IsOnline() ? Tracking_GetMask() : 0u;
+                /* v2.7：只有收到行驶指令/正在减速/已有速度时才让循迹环出力；
+                   站立（s_speedCmd=0、Target≈0、AveSpeed≈0）时保持不动，避免原地扭轮 */
+                uint8_t moving = (fabsf(s_speedCmd) > 0.05f ||
+                                  fabsf(SpeedPID.Target) > 0.05f ||
+                                  fabsf(AveSpeed) > 0.10f) ? 1u : 0u;
 
-                if (mask != 0u)
+                if (mask != 0u && moving)
                 {
-                    /* 至少一路压到黑线：正常循迹差速 */
+                    /* 至少一路压到黑线且处于行驶/减速状态：正常循迹差速 */
                     s_trackLostTicks = 0;
                     s_trackLostStopDone = 0;
                     TrackPID.Actual = Tracking_GetError();
@@ -843,18 +848,34 @@ void Control_Loop(void)
                         DifPWM = (int16_t)d;
                     }
                 }
+                else if (mask != 0u)
+                {
+                    /* 压线但车静止：不扭轮，只保持待命（OLED 仍显示位图/偏差） */
+                    PID_Init(&TrackPID);
+                    DifPWM = s_steerPWM;
+                    s_trackLostTicks = 0;
+                    s_trackLostStopDone = 0;
+                }
                 else
                 {
                     /* 丢线/模块离线：立即撤掉循迹差速（只留手动转向），连续丢线达阈值后受控停车 */
                     PID_Init(&TrackPID);                 /* 清 PID 状态，重新压线时无微分冲击 */
                     DifPWM = s_steerPWM;
-                    if (s_trackLostTicks < 250) { s_trackLostTicks++; }
-                    if (s_trackLostTicks >= TRACK_LOST_STOP_TICKS)
+                    if (!moving)
                     {
-                        if (!s_trackLostStopDone)
+                        s_trackLostTicks = 0;
+                        s_trackLostStopDone = 0;
+                    }
+                    else
+                    {
+                        if (s_trackLostTicks < 250) { s_trackLostTicks++; }
+                        if (s_trackLostTicks >= TRACK_LOST_STOP_TICKS)
                         {
-                            Control_StopMove();          /* 只置受控停车请求，保持直立 */
-                            s_trackLostStopDone = 1;
+                            if (!s_trackLostStopDone)
+                            {
+                                Control_StopMove();          /* 只置受控停车请求，保持直立 */
+                                s_trackLostStopDone = 1;
+                            }
                         }
                     }
                 }
