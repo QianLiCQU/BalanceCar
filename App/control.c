@@ -462,8 +462,8 @@ uint8_t Control_AngleTeachZero(void)
     gyroRateDps = (meanGy - (float)GYRO_Y_OFFSET - s_gyroYBias) / GYRO_LSB_PER_DPS;
     residualDps = gyroRateDps - slopeDps;
     if (!isfinite(slopeDps) || !isfinite(residualDps) ||
-        fabsf(slopeDps) > ZERO_TEACH_MAX_RATE_DPS ||
-        fabsf(residualDps) > ZERO_TEACH_MAX_RATE_DPS)
+        fabsf(slopeDps) > ZERO_TEACH_MAX_SLOPE_DPS ||
+        fabsf(residualDps) > ZERO_TEACH_MAX_RESIDUAL_DPS)
     {
         HAL_NVIC_EnableIRQ(TIM6_DAC_IRQn);
         s_zeroTeachErr = 2u;
@@ -617,6 +617,11 @@ void Control_Start(void)
     lastVertexOdometer = -10000.0f;
     s_speedFilt = 0.0f;  s_startKick = 0;  s_startKickTicks = 0;  s_speedCmdLast = 0.0f;
     s_speedCmd = 0.0f;  s_steerPWM = 0;     /* 遥控指令也清零，防上次残留 */
+    /* v2.8.6：K1 启动只进入站立运动模式，不再记忆/自动恢复循迹或前进指令；
+       必须启动后再发 [line,1] 才开始循迹前进 */
+    s_trackEnabled = 0;  s_trackReq = 0;
+    s_trackLostTicks = 0;  s_trackLostStopDone = 0;
+    TrackPID.Out = 0.0f;
     /* v2.5：重新启动时清 IMU 故障/噪声计数，让修好/重新固定后的传感器可重新学习；
        若仍然读失败，50ms 后会再次触发硬停。 */
     ImuFaultFlag = 0;  ImuNoisyFlag = 0;
@@ -637,6 +642,9 @@ void Control_Stop(void)
     s_trackLostTicks = 0;
     s_trackLostStopDone = 0;
     s_speedCmd = 0.0f;  s_steerPWM = 0;
+    /* v2.8.6：关闭 K1 停止后不记忆任何运动指令（含循迹模式），下次启动须重新发 [line,1] */
+    s_trackEnabled = 0;  s_trackReq = 0;
+    TrackPID.Out = 0.0f;  DifPWM = 0;
     s_speedFilt = 0.0f;  s_startKick = 0;  s_startKickTicks = 0;  s_speedCmdLast = 0.0f;
     SpeedPID.Target = 0.0f;  SpeedPID.Out = 0.0f;  SpeedPID.ErrorInt = 0.0f;
     AnglePID.Target = 0.0f;  AnglePID.Out = 0.0f;
@@ -1044,9 +1052,19 @@ void Control_Loop(void)
             PID_Init(&TrackPID);
             s_trackLostTicks = 0;
             s_trackLostStopDone = 0;
-            /* v2.8：若先发了较快的 go 再开循迹，同样把当前速度指令压到循迹上限 */
-            if (s_speedCmd >  s_trackSpeedMax) { s_speedCmd =  s_trackSpeedMax; }
-            if (s_speedCmd < -s_trackSpeedMax) { s_speedCmd = -s_trackSpeedMax; }
+            /* v2.8.6：开启循迹即自动前进 0.6 转/秒；只允许在 K1 已启动的运动模式下触发，
+               停止状态不缓存请求，下次 K1 启动仍保持站立 */
+            if (RunFlag)
+            {
+                s_speedCmd = TRACK_AUTO_SPEED;
+                if (s_speedCmd > s_trackSpeedMax) { s_speedCmd = s_trackSpeedMax; }
+                if (s_speedCmd < -s_trackSpeedMax) { s_speedCmd = -s_trackSpeedMax; }
+            }
+            else
+            {
+                s_trackEnabled = 0;
+                s_speedCmd = 0.0f;
+            }
         }
         else if (s_trackReq == 2u)
         {
@@ -1056,6 +1074,7 @@ void Control_Loop(void)
             s_trackLostTicks = 0;
             s_trackLostStopDone = 0;
             DifPWM = s_steerPWM;        /* 关闭循迹：仅保留手动转向差速 */
+            if (RunFlag) { Control_StopMove(); }   /* v2.8.5：退出循迹自动前进时受控停车，避免无循迹继续直冲 */
         }
 
         if (RunFlag)

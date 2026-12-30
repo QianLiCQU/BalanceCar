@@ -209,7 +209,15 @@ int main(void)
         }
         else if (dt >= 30)
         {
-          if (!RunFlag) { Control_Start(); } else { Control_Stop(); }
+          if (!RunFlag) { Control_Start(); }
+          else
+          {
+            Control_Stop();
+            /* v2.8.6：关闭 K1 后不保留运动指令与自动遥测 */
+            btTelemOn = 0;
+            btTelemManual = 0;
+            btTelemStopHold = 0;
+          }
         }
       }
       k1WasDown = k1Down;
@@ -563,6 +571,8 @@ static void BT_Parse(char *pkt)
 
   if ((p = strstr(pkt, "go,")) != NULL)
   {
+    /* v2.8.6：必须先按 K1 启动运动模式，才接受运动指令 */
+    if (!RunFlag) { BT_Ack("ERR NOT RUN\r\n"); return; }
     /* [go,+1.5] 前进 1.5 转/秒；负值后退 */
     float v = (float)atof(p + 3);
     float applied = Control_SetSpeedTarget(v);   /* v2.6：回显实际限幅后的值 */
@@ -574,6 +584,8 @@ static void BT_Parse(char *pkt)
   }
   else if ((p = strstr(pkt, "turn,")) != NULL)
   {
+    /* v2.8.6：运动指令只在 K1 启动后接受 */
+    if (!RunFlag) { BT_Ack("ERR NOT RUN\r\n"); return; }
     /* [turn,+20] 转向差速偏移，正/负=左右；[turn,0] 回正 */
     int d = atoi(p + 5);
     if (d > 40)  { d = 40; }
@@ -584,9 +596,18 @@ static void BT_Parse(char *pkt)
   }
   else if ((p = strstr(pkt, "line,")) != NULL)
   {
-    /* v2.7：[line,1] 开启差速循迹（丢线 300ms 自动受控停车）；[line,0] 关闭，仅保留手动 turn */
+    /* v2.8.6：[line,1] 仅在 K1 启动后接受：自动以 TRACK_AUTO_SPEED(0.6) 前进；
+       [line,0] 关闭循迹并受控停车。停止状态不记忆 line 指令。 */
     int en = atoi(p + 5);
+    if (en && !RunFlag) { BT_Ack("ERR NOT RUN\r\n"); return; }
     Control_SetTrackEnable(en ? 1u : 0u);
+    if (en)
+    {
+      /* v2.8.6：自动循迹不需要定时蓝牙遥测，保持静默（需要时再发 [telem,1]） */
+      btTelemOn = 0;
+      btTelemManual = 0;
+      btTelemStopHold = 0;
+    }
     snprintf(ack, sizeof(ack), "OK line %d\r\n", en ? 1 : 0);
     BT_Ack(ack);
   }

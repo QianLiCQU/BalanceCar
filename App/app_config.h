@@ -25,9 +25,11 @@
 #define GYRO_Y_OFFSET         0       // 【实测】陀螺仪 Y 轴零漂（原始值），静止时读 GY 填入
 #define ANGLE_CENTER_OFFSET   0.4f    // 【实测】机械中心角（度）：12-14 车自寻平衡点 A≈+0.4，offset 0.8-0.4=0.4
 #define FALL_ANGLE_LIMIT      50.0f   // 倒地保护角度（度），超过则停机
-#define ZERO_TEACH_MAX_SPAN_DEG 6.0f  // v2.8.1：示教1s内原始角度峰峰值超过此值判手抖/未扶稳，拒绝保存
-                                      //   6° 给手扶微晃留余量；若经常误报可放宽到 8°，但不要带到车上运动时示教
-#define ZERO_TEACH_MAX_RATE_DPS 2.0f  // v2.8.2：示教采样估计的倾斜角速度/陀螺残余零漂超过此值判未扶稳，拒绝保存
+#define ZERO_TEACH_MAX_SPAN_DEG 15.0f // v2.8.4：示教1s内原始角度峰峰值超过此值判手抖/未扶稳，拒绝保存
+                                      //   10°→15°：手扶平衡点微调时给更大余量
+#define ZERO_TEACH_MAX_SLOPE_DPS 15.0f // v2.8.4：手扶时允许的缓慢倾斜速度（°/s），超过判甩动/未扶稳
+                                      //   8°→15°：慢速摆位不再误报 HOLD STILL；真实倾斜速度会用回归扣除
+#define ZERO_TEACH_MAX_RESIDUAL_DPS 5.0f // v2.8.4：扣掉真实倾斜后，陀螺Y残余零漂超过此值判异常，拒绝保存
 
 /* ===================== IMU 松动/异常检测（v2.6）===================== */
 /* MPU6050 松动时可能：I2C 偶发失败、角度跳动、振动噪声。
@@ -124,9 +126,10 @@
 #define TRACK_OUT_MIN        (-50.0f)
 #define TRACK_INT_MAX         20.0f
 #define TRACK_INT_MIN        (-20.0f)
-#define TRACK_SPEED_MAX       0.8f    // v2.8：首测 0.8 转/秒（约 0.16m/s）；鲁棒上限 1.0，可在线调到 <=1.0
-#define TRACK_SPEED_MAX_LIMIT 1.0f    // v2.8：循迹速度上限的运行时安全上限（仿真 1.1 以上余量很窄）
+#define TRACK_SPEED_MAX       1.05f   // v2.8.4：0.8→1.05 转/秒（约 +1/3，约 0.21m/s），正常循迹稍快
+#define TRACK_SPEED_MAX_LIMIT 1.30f   // v2.8.4：循迹速度上限的运行时安全上限（原 1.0 会限制提速；仿真 >=1.2 余量变窄，慎调）
 #define TRACK_SPEED_MAX_MIN   0.2f    // v2.8：运行时最低速度上限
+#define TRACK_AUTO_SPEED      0.6f    // v2.8.6：[line,1] 自动循迹速度（转/秒）；仅 K1 运动模式下接受
 #define TRACK_LOST_STOP_TICKS 3       // v2.8：循迹模式连续丢线 3×100ms=300ms → Control_StopMove() 受控停车
 #define TRACK_LOST_HOLD_TICKS 1       // v2.8：丢线首拍(100ms)保持上一拍舵量，桥接传感器瞬时盲区/抖动；0=立即撤舵
 #define TRACK_SAMPLE_PERIOD_MS 20     // v2.7：主循环灰度采样周期（约 28ms/次含 I2C 耗时）
