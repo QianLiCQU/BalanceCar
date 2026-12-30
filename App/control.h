@@ -55,6 +55,8 @@ void Control_Init(void);        // 上电初始化（给 PID 装初值）
 uint8_t Control_GyroCalibrate(void); // 陀螺仪零偏自动标定（静止约 1 秒）；返回 1=成功
 uint8_t Control_AngleTeachZero(void); // 角度零点一键示教（K1 长按，手扶平衡点静止 1 秒）；1=成功
 float Control_GetZeroTrim(void);   // 读取当前示教零点补偿值（OLED 显示用）
+uint8_t Control_GetZeroLoaded(void);   // v2.8.1：上电是否从 Flash 成功恢复过零点
+uint8_t Control_GetZeroTeachErr(void); // v2.8.1：最近一次示教失败原因 1=采样不足 2=不稳 3=超范围 4=保存失败
 void Control_Start(void);       // 启动（清 PID + RunFlag=1）
 void Control_Stop(void);        // 停止（RunFlag=0，电机停）
 void Control_Loop(void);        // 1ms 调用一次（在 TIM6 中断回调里）
@@ -73,5 +75,11 @@ void    Control_SetTrimEnable(uint8_t en); // 1=开启（运行中保留偏置�
 /* v2.7 循迹模式（默认关；[line,1] 开 / [line,0] 关） */
 void    Control_SetTrackEnable(uint8_t en); // 1=启用差速循迹，0=旁路循迹（仅保留手动 turn）
 uint8_t Control_GetTrackEnabled(void);      // 当前是否启用循迹
+
+/* v2.8 循迹参数在线可调（供蓝牙 [slider,...] 使用，越界自动夹紧/拒绝） */
+void    Control_SetTrackSpeedMax(float v);      // 循迹模式速度上限（0.2~1.0 转/秒）
+float   Control_GetTrackSpeedMax(void);
+void    Control_SetTrackOutMax(float v);        // 差速限幅（20~80）
+void    Control_SetTrackLostHoldTicks(uint8_t n); // 丢线保持拍数（0~2，每拍100ms）
 
 #endif

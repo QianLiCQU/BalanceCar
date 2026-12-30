@@ -1,0 +1,33 @@
+{
+  "说明": "循迹仿真给出的鲁棒参数箱（不是死值）。全部基于仿真模型，实车需按步骤验证。",
+  "sim_assumptions": {
+    "yaw_gain_dps_per_pwm_range": [1.5, 5.0],
+    "yaw_gain_nominal": 3.0,
+    "yaw_tau_s_range": [0.1, 0.3],
+    "yaw_deadband_pwm_range": [0, 2.0],
+    "speed_tau_s": 0.12,
+    "sensor_ahead_mm": 80,
+    "sensor_spacing_mm_assumed": 15,
+    "detect_halfwidth_mm_assumed": 9,
+    "sample_period_ms_range": [20, 40]
+  },
+  "recommended_box": {
+    "TRACK_KP": {"min": 14, "max": 18, "start": 16},
+    "TRACK_KD": {"min": 4, "max": 8, "start": 4},
+    "TRACK_SPEED_MAX_rev_s": {"min": 0.8, "max": 1.0, "first_test": 0.8},
+    "TRACK_DIV_ms": 100,
+    "TRACK_OUT_MAX": 50,
+    "TRACK_DIFF_SIGN": -1,
+    "TRACK_LOST_STOP_TICKS": 3
+  },
+  "conditional_notes": {
+    "speed_0.8_rev_s": "Kp 14~16, Kd 0~8 均可 100% 通过（36/36 组合）",
+    "speed_0.9_rev_s": "Kp 13~18, Kd 0~8 100%；Kp 12 需 Kd>=4",
+    "speed_1.0_rev_s": "Kp 15~18 需 Kd>=4；Kp 14 需 Kd>=6；Kp 16 无 Kd 时仅 92%",
+    "speed_1.1_rev_s": "仅 Kp 16~18 + Kd 6~8 达到 100%，余量很窄，不推荐作为默认",
+    "speed_ge_1.2_rev_s": "鲁棒通过率显著下降，1.5 转/秒基本不可用",
+    "sensor_rule": "传感器相邻间距必须 <= 2 * 单路有效判黑半宽（即间距不超过有效压黑宽度），否则存在盲带，车停带内会误判丢线",
+    "sharp_corner": "R20 近似直角弯：1.0 转/秒下任何 Kp/Kd 都不通过；仅 0.3 转/秒 + Kp24 勉强通过。90° 弯做成圆角时 Kp16/Kd4 可通过的最小半径：0.6r/s→R80，0.8r/s→R100，1.0r/s→R150（见 sweep_corner_radius.csv）",
+    "firmware_slider_limit": "当前 main.c 的 [slider,TrackKp,x] 仅允许 0~10，需放宽上限并增加 TrackKd 滑块才能在线调推荐值"
+  }
+}

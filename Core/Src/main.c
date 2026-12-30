@@ -133,15 +133,25 @@ int main(void)
     OLED_Update();
     uint8_t calOk = Control_GyroCalibrate();   /* 有效样本不足会返回 0 */
     OLED_Clear();
-    OLED_ShowString(0, 0, calOk ? "CAL OK" : "CAL ERR");
-    OLED_ShowString(0, 16, calOk ? "MPU FIXED?" : "CHECK MPU/STILL");
+    if (calOk)
+    {
+      OLED_ShowString(0, 0,  "CAL OK");
+      /* v2.8.1：开机显示从 Flash 恢复的零点，断电上电核对是否记住 */
+      OLED_Printf(0, 16, "Z:%+05.2f %s", Control_GetZeroTrim(),
+                  Control_GetZeroLoaded() ? "OK" : "--");
+    }
+    else
+    {
+      OLED_ShowString(0, 0,  "CAL ERR");
+      OLED_ShowString(0, 16, "CHECK MPU/STILL");
+    }
     OLED_Update();
     if (!calOk)
     {
       ImuInitFailFlag = 1;
       ImuFaultFlag = 1;
     }
-    HAL_Delay(calOk ? 300 : 800);
+    HAL_Delay(calOk ? 700 : 800);
   }
 
   /* 蓝牙：开 USART2 单字节接收中断 */
@@ -182,13 +192,20 @@ int main(void)
           {
             OLED_Printf(0, 0,  "ZERO OK");
             OLED_Printf(0, 16, "trim:%+06.2f", Control_GetZeroTrim());
+            OLED_ShowString(0, 32, "FLASH VERIFIED");
           }
           else
           {
-            OLED_ShowString(0, 0,  "ZERO ERR");
-            OLED_ShowString(0, 16, "CHECK MPU/STILL");
+            uint8_t err = Control_GetZeroTeachErr();
+            OLED_ShowString(0, 0, "ZERO ERR");
+            if (err == 1)      { OLED_ShowString(0, 16, "MPU/STILL"); }
+            else if (err == 2) { OLED_ShowString(0, 16, "HOLD STILL"); }
+            else if (err == 3) { OLED_ShowString(0, 16, "TILT RANGE"); }
+            else               { OLED_ShowString(0, 16, "FLASH FAIL"); }
+            OLED_ShowString(0, 32, "ZERO UNCHANGED");
           }
           OLED_Update();
+          HAL_Delay(1200);   /* v2.8.1：让示教结果/失败原因留在屏幕上看清再回主界面 */
         }
         else if (dt >= 30)
         {
@@ -458,8 +475,33 @@ static uint8_t BT_SetSlider(const char *name, float v)
   }
   if (!strcmp(name, "TrackKp"))
   {
-    if (v < 0.0f || v > 10.0f) { return 0; }
+    /* v2.8：仿真鲁棒区间 14~18，上限放宽到 24 便于在线细调 */
+    if (v < 0.0f || v > 24.0f) { return 0; }
     TrackPID.Kp = v;  return 1;
+  }
+  if (!strcmp(name, "TrackKd"))
+  {
+    /* v2.8：仿真鲁棒区间 4~8（1.0 转/秒时 Kd 不能为 0） */
+    if (v < 0.0f || v > 12.0f) { return 0; }
+    TrackPID.Kd = v;  return 1;
+  }
+  if (!strcmp(name, "TrackSpeedMax"))
+  {
+    /* v2.8：循迹速度上限，0.2~1.0 转/秒（仿真首测 0.8，鲁棒上限 1.0） */
+    if (v < TRACK_SPEED_MAX_MIN || v > TRACK_SPEED_MAX_LIMIT) { return 0; }
+    Control_SetTrackSpeedMax(v);  return 1;
+  }
+  if (!strcmp(name, "TrackOutMax"))
+  {
+    /* v2.8：差速限幅，仿真默认 50，允许 20~80 在线微调 */
+    if (v < 20.0f || v > 80.0f) { return 0; }
+    Control_SetTrackOutMax(v);  return 1;
+  }
+  if (!strcmp(name, "TrackHold"))
+  {
+    /* v2.8：丢线首拍保持舵量的拍数（0=立即撤舵，1~2 桥接瞬时盲区） */
+    if (v < 0.0f || v > 2.0f) { return 0; }
+    Control_SetTrackLostHoldTicks((uint8_t)(v + 0.5f));  return 1;
   }
   if (!strcmp(name, "Offset"))
   {

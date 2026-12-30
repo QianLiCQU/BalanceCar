@@ -52,7 +52,7 @@ volatile uint8_t    VertexCount = 0;
 /* 开机自动标定的陀螺仪零偏（静止 1s 平均值），叠加在手工常量之上。
    2026-12-14 加入：GYRO_Y_OFFSET 一直为 0 没标定过，D 项会带着零漂跑；
    每次上电自动测，比手工填常量省事也更准。 */
-static float s_gyroYBias = 0.0f;
+static volatile float s_gyroYBias = 0.0f;
 static float s_gyroZBias = 0.0f;
 
 /* v2.5：IMU 读失败/噪声计数（只在 10ms 角度任务里访问） */
@@ -65,7 +65,7 @@ static float    s_imuPrevAngle = 0.0f;
    采样加速度角平均作为零点补偿。2026-12-17 加入：
    手工填 ANGLE_CENTER_OFFSET 需要反复烧录逼近（0.4~1.2 来回试），
    示教法现场一次到位。 */
-static float s_angleZeroTrim = 0.0f;
+static volatile float s_angleZeroTrim = 0.0f;
 
 /* v2.5 重心/配平慢速自整定（角度偏置，度）。声明放前面，供 getter/示教/ISR 共用 */
 static volatile float   s_angleTrim = 0.0f;
@@ -80,66 +80,203 @@ static volatile uint8_t s_trackEnabled = TRACK_ENABLE_DEFAULT;
 static volatile uint8_t s_trackReq = 0;    /* 0=无 1=开启 2=关闭 */
 static uint8_t          s_trackLostTicks = 0;
 static volatile uint8_t s_trackLostStopDone = 0;
+static volatile float   s_trackSpeedMax = TRACK_SPEED_MAX;          /* v2.8：运行时速度上限 */
+static volatile float   s_trackOutMax = TRACK_OUT_MAX;             /* v2.8：运行时差速限幅 */
+static volatile uint8_t s_trackLostHoldTicks = TRACK_LOST_HOLD_TICKS; /* v2.8：丢线保持拍数 */
 
-/* ---------------- 零点掉电保存（内部 Flash 最后一扇区） ----------------
-   STM32F407ZGT6 = 1MB Flash，扇区 11 起始 0x080E0000（128KB），
-   本工程代码仅 ~30KB（扇区 0~1），扇区 11 闲置，拿来存零点。
-   记录 = magic + trim + ~magic，三字段校验，掉电/重上电自动恢复。 */
-#define ZERO_FLASH_ADDR   0x080E0000u
-#define ZERO_FLASH_SECTOR FLASH_SECTOR_11
-#define ZERO_MAGIC        0x5A17C0DEu
+/* ---------------- 零点掉电保存（内部 Flash 双扇区 A/B 备份） ----------------
+   v2.8.1：原实现只写扇区 11 且不检查 HAL 返回值，擦写失败时仍显示 ZERO OK，
+   断电后就像“记不住”。现在改为 A/B 两个扇区轮换 + 写后回读校验 + 失败自动重试：
+     A = 扇区 11 @ 0x080E0000，B = 扇区 10 @ 0x080C0000（代码仅 ~0x9AB0，远小于 0x080C0000）
+   每次示教只擦写“非当前槽”，旧槽保留到新槽写成功，掉电/擦写中断仍能恢复旧零点。
+   记录 = magic + trim + ~magic + seq + crc；旧版仅前 12 字节的记录仍兼容读取。 */
+#define ZERO_FLASH_ADDR    0x080E0000u
+#define ZERO_FLASH_SECTOR  FLASH_SECTOR_11
+#define ZERO_BACKUP_ADDR   0x080C0000u
+#define ZERO_BACKUP_SECTOR FLASH_SECTOR_10
+#define ZERO_MAGIC         0x5A17C0DEu
+#define ZERO_CRC_MASK      0xA5A55A5Au
 
 typedef struct
 {
     uint32_t magic;     /* ZERO_MAGIC */
     float    trim;      /* 零点补偿（度） */
-    uint32_t magicInv;  /* ~ZERO_MAGIC，校验用 */
+    uint32_t magicInv;  /* ~ZERO_MAGIC */
+    uint32_t seq;       /* 递增序号，越大越新 */
+    uint32_t crc;       /* 轻量校验：magic ^ seq ^ trimBits ^ MASK */
 } ZeroStore_t;
 
-/** 上电加载：Flash 里记录有效则恢复示教零点 */
-static void Control_LoadZero(void)
+static uint8_t  s_zeroLoaded = 0;       /* 上电是否从 Flash 恢复过有效零点 */
+static uint8_t  s_zeroSlot = 0xFFu;     /* 当前生效槽：0=A(扇区11)，1=B(扇区10)，0xFF=无 */
+static uint32_t s_zeroSeq = 0;
+static uint8_t  s_zeroTeachErr = 0;     /* 1=采样不足 2=不稳 3=超范围 4=保存失败 */
+
+static uint32_t Zero_BitsOf(float v)
 {
-    const ZeroStore_t *s = (const ZeroStore_t *)ZERO_FLASH_ADDR;
-    /* v2.5：magic 对不代表内容一定有效——Flash 异常/旧记录可能给出 NaN 或离谱零点，
-       直接拿来算角度会让纯 P 速度环持续跑偏，因此再加 finite 与 ±15° 范围校验。 */
-    if (s->magic == ZERO_MAGIC && s->magicInv == ~ZERO_MAGIC &&
-        isfinite(s->trim) && fabsf(s->trim) <= 15.0f)
-    {
-        s_angleZeroTrim = s->trim;
-    }
+    union { float f; uint32_t u; } u;
+    u.f = v;
+    return u.u;
 }
 
-/** 示教后保存：擦扇区 + 写记录（擦写约 1~2s，屏幕会短暂定格，属正常） */
-static void Control_SaveZero(void)
+static uint32_t Zero_CrcOf(uint32_t seq, uint32_t trimBits)
 {
-    uint32_t secErr = 0;
-    uint32_t trimBits;
-    FLASH_EraseInitTypeDef er;
+    return ZERO_MAGIC ^ seq ^ trimBits ^ ZERO_CRC_MASK;
+}
 
-    if (!isfinite(s_angleZeroTrim) || fabsf(s_angleZeroTrim) > 15.0f)
+/** 校验一条 Flash 记录；兼容 v2.5~v2.8 的旧 12 字节记录（seq/crc 为擦除态 0xFFFFFFFF） */
+static uint8_t Control_ZeroRecordValid(const volatile ZeroStore_t *s, uint32_t *seqOut)
+{
+    float trim;
+    uint32_t bits;
+
+    if (s->magic != ZERO_MAGIC || s->magicInv != ~ZERO_MAGIC) { return 0; }
+    trim = s->trim;
+    if (!isfinite(trim) || fabsf(trim) > 15.0f) { return 0; }
+    bits = Zero_BitsOf(trim);
+
+    if (s->seq == 0xFFFFFFFFu && s->crc == 0xFFFFFFFFu)
     {
-        return;                         /* v2.5：坏零点不写 Flash，宁可保留旧值 */
+        *seqOut = 0u;                   /* 旧版记录：按 seq=0 兼容 */
+        return 1u;
     }
+    if (s->crc != Zero_CrcOf(s->seq, bits)) { return 0; }
+    *seqOut = s->seq;
+    return 1u;
+}
 
-    er.TypeErase    = FLASH_TYPEERASE_SECTORS;
-    er.Sector       = ZERO_FLASH_SECTOR;
-    er.NbSectors    = 1;
-    er.VoltageRange = FLASH_VOLTAGE_RANGE_3;
+/** 上电加载：A/B 两个槽都检查，取校验有效的较新记录 */
+static void Control_LoadZero(void)
+{
+    const volatile ZeroStore_t *a = (const volatile ZeroStore_t *)ZERO_FLASH_ADDR;
+    const volatile ZeroStore_t *b = (const volatile ZeroStore_t *)ZERO_BACKUP_ADDR;
+    uint32_t seqA = 0, seqB = 0;
+    uint8_t  okA, okB, useA;
 
-    trimBits = *(uint32_t *)&s_angleZeroTrim;
+    s_zeroLoaded = 0u;
+    s_zeroSlot = 0xFFu;
+    s_zeroSeq = 0u;
+    s_angleZeroTrim = 0.0f;
 
-    HAL_FLASH_Unlock();
-    HAL_FLASHEx_Erase(&er, &secErr);
-    HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, ZERO_FLASH_ADDR,     ZERO_MAGIC);
-    HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, ZERO_FLASH_ADDR + 4, trimBits);
-    HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, ZERO_FLASH_ADDR + 8, ~ZERO_MAGIC);
-    HAL_FLASH_Lock();
+    okA = Control_ZeroRecordValid(a, &seqA);
+    okB = Control_ZeroRecordValid(b, &seqB);
+    if (!okA && !okB) { return; }
+
+    if (okA && okB) { useA = ((int32_t)(seqA - seqB) >= 0) ? 1u : 0u; }
+    else            { useA = okA ? 1u : 0u; }
+
+    if (useA)
+    {
+        s_angleZeroTrim = a->trim;
+        s_zeroSlot = 0u;
+        s_zeroSeq = seqA;
+    }
+    else
+    {
+        s_angleZeroTrim = b->trim;
+        s_zeroSlot = 1u;
+        s_zeroSeq = seqB;
+    }
+    s_zeroLoaded = 1u;
+}
+
+/** 示教后保存：擦写非当前槽 + 逐字回读校验，失败最多重试 2 次；返回 1=确认写入 */
+static uint8_t Control_SaveZero(float trim)
+{
+    uint32_t trimBits, seq, crc, addr, sector;
+    uint32_t words[5];
+    uint8_t  target, attempt, i;
+
+    if (!isfinite(trim) || fabsf(trim) > 15.0f) { return 0u; }
+
+    trimBits = Zero_BitsOf(trim);
+    seq = s_zeroSeq + 1u;
+    target = (s_zeroSlot == 0u) ? 1u : 0u;   /* 当前 A 写 B；当前 B 或无记录写 A */
+    if (target)
+    {
+        addr = ZERO_BACKUP_ADDR;
+        sector = ZERO_BACKUP_SECTOR;
+    }
+    else
+    {
+        addr = ZERO_FLASH_ADDR;
+        sector = ZERO_FLASH_SECTOR;
+    }
+    crc = Zero_CrcOf(seq, trimBits);
+    words[0] = ZERO_MAGIC;
+    words[1] = trimBits;
+    words[2] = ~ZERO_MAGIC;
+    words[3] = seq;
+    words[4] = crc;
+
+    for (attempt = 0; attempt < 2u; attempt++)
+    {
+        FLASH_EraseInitTypeDef er = {0};
+        uint32_t secErr = 0;
+        HAL_StatusTypeDef st;
+        uint8_t ok = 1u;
+
+        er.TypeErase    = FLASH_TYPEERASE_SECTORS;
+        er.Banks        = FLASH_BANK_1;
+        er.Sector       = sector;
+        er.NbSectors    = 1;
+        er.VoltageRange = FLASH_VOLTAGE_RANGE_3;
+
+        HAL_FLASH_Unlock();
+        __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_EOP | FLASH_FLAG_OPERR | FLASH_FLAG_WRPERR |
+                               FLASH_FLAG_PGAERR | FLASH_FLAG_PGPERR | FLASH_FLAG_PGSERR);
+        st = HAL_FLASHEx_Erase(&er, &secErr);
+        if (st != HAL_OK || secErr != 0xFFFFFFFFu) { ok = 0u; }
+
+        if (ok)
+        {
+            for (i = 0; i < 5u; i++)
+            {
+                if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD,
+                                      addr + (uint32_t)i * 4u,
+                                      (uint64_t)words[i]) != HAL_OK)
+                {
+                    ok = 0u;
+                    break;
+                }
+            }
+        }
+        HAL_FLASH_Lock();
+
+        if (ok)
+        {
+            const volatile uint32_t *p = (const volatile uint32_t *)addr;
+            __DSB();
+            __ISB();
+            for (i = 0; i < 5u; i++)
+            {
+                if (p[i] != words[i]) { ok = 0u; break; }
+            }
+        }
+        if (ok)
+        {
+            s_zeroSlot = target;
+            s_zeroSeq = seq;
+            s_zeroLoaded = 1u;
+            return 1u;
+        }
+    }
+    return 0u;                          /* 旧槽未动，仍能恢复上一次有效零点 */
 }
 
 /** 读取当前示教零点补偿值（OLED 显示用） */
 float Control_GetZeroTrim(void)
 {
     return s_angleZeroTrim;
+}
+
+uint8_t Control_GetZeroLoaded(void)
+{
+    return s_zeroLoaded;
+}
+
+uint8_t Control_GetZeroTeachErr(void)
+{
+    return s_zeroTeachErr;
 }
 
 /** v2.5：读取慢自整定配平偏置（度） */
@@ -179,6 +316,41 @@ uint8_t Control_GetTrackEnabled(void)
     return s_trackEnabled;
 }
 
+/** v2.8：运行时修改循迹速度上限（夹在 TRACK_SPEED_MAX_MIN ~ TRACK_SPEED_MAX_LIMIT）。
+ *  若当前已有更快的 go 指令，同步把指令压到新上限（目标仍走斜坡，不阶跃）。 */
+void Control_SetTrackSpeedMax(float v)
+{
+    if (!isfinite(v)) { return; }
+    if (v < TRACK_SPEED_MAX_MIN)   { v = TRACK_SPEED_MAX_MIN; }
+    if (v > TRACK_SPEED_MAX_LIMIT) { v = TRACK_SPEED_MAX_LIMIT; }
+    s_trackSpeedMax = v;
+    if (s_trackEnabled && fabsf(s_speedCmd) > v)
+    {
+        s_speedCmd = (s_speedCmd > 0.0f) ? v : -v;
+    }
+}
+
+float Control_GetTrackSpeedMax(void)
+{
+    return s_trackSpeedMax;
+}
+
+void Control_SetTrackOutMax(float v)
+{
+    if (!isfinite(v)) { return; }
+    if (v < 20.0f) { v = 20.0f; }
+    if (v > 80.0f) { v = 80.0f; }
+    s_trackOutMax = v;
+    TrackPID.OutMax = v;
+    TrackPID.OutMin = -v;
+}
+
+void Control_SetTrackLostHoldTicks(uint8_t n)
+{
+    if (n > 2) { n = 2; }               /* 最多保持 2×100ms；停车阈值仍是 3 拍 */
+    s_trackLostHoldTicks = n;
+}
+
 /** 遥控：设定速度指令（转/秒），正=前进 负=后退，自动限幅 ±3。
  *  写入 s_speedCmd，由速度环每拍斜坡逼近，指令不直接突变速度环目标 */
 float Control_SetSpeedTarget(float t)
@@ -186,7 +358,7 @@ float Control_SetSpeedTarget(float t)
     float lim = SPEED_CMD_MAX;          /* 遥控通用限幅 ±3 转/秒 */
     if (!isfinite(t)) { t = 0.0f; }     /* v2.5：NaN/Inf 不接受；NaN 当作停车 */
     if (fabsf(t) > 0.05f) { s_trackLostStopDone = 0; }  /* v2.7：新 go 指令允许在丢线时再触发一次受控停车 */
-    if (s_trackEnabled && lim > TRACK_SPEED_MAX) { lim = TRACK_SPEED_MAX; }  /* v2.7：循迹模式压低速度上限 */
+    if (s_trackEnabled && lim > s_trackSpeedMax) { lim = s_trackSpeedMax; }  /* v2.8：循迹模式运行时速度上限 */
     if (t >  lim) { t =  lim; }
     if (t < -lim) { t = -lim; }
     s_speedCmd = t;
@@ -212,43 +384,112 @@ void Control_StopMove(void)
 }
 
 /** 角度零点示教：采样 1 秒 AngleAcc 平均存为零点。调用期间车必须静止在平衡点！
- *  v2.5：只累加成功读到的样本；有效样本不足 80% 不写 Flash，返回 0。 */
+ *  v2.5：只累加成功读到的样本；有效样本不足 80% 不写 Flash，返回 0。
+ *  v2.8.1：增加手抖/角度超范围检查；Flash 改为 A/B 槽校验保存，失败保留旧零点并返回 0。
+ *  v2.8.2：同步估计并修正陀螺仪 Y 轴零偏——只调加速度零点时，滤波角会被陀螺残余零漂拉回原偏置
+ *          （现象：示教成功但主界面 A 仍是 -0.4）。用 1s 内的加速度角斜率扣除真实倾斜速度，再
+ *          把剩余角速度作为陀螺零漂修正掉，保证示教后 A 稳态回到 0。 */
 uint8_t Control_AngleTeachZero(void)
 {
     int16_t AX, AY, AZ, GX, GY, GZ;
     float   sum = 0.0f;
+    float   vmin = 1.0e9f, vmax = -1.0e9f;
+    float   sumT = 0.0f, sumTT = 0.0f, sumTVal = 0.0f, sumGy = 0.0f;
     int16_t i;
     uint16_t good = 0;
+    float mean;
+    float slopeDps, meanGy, gyroRateDps, residualDps, newGyroBias;
+    uint32_t t0;
 
     /* v2.5：示教在主循环里读 I2C，而 TIM6 的 Angle_Update 也会读同一个 I2C；
        两个 HAL_I2C 事务并发会互相打断，导致示教读到旧值/误报 IMU 故障。
        示教期间车必须是停止的，这里只暂停 TIM6 中断 1s（SysTick/USART 照常）。 */
     HAL_NVIC_DisableIRQ(TIM6_DAC_IRQn);
+    s_zeroTeachErr = 0u;
+    t0 = HAL_GetTick();
 
     for (i = 0; i < 100; i++)           /* 100 × 10ms = 1 秒 */
     {
         if (MPU6050_GetData(&AX, &AY, &AZ, &GX, &GY, &GZ))
         {
-            sum += -atan2f((float)AX, (float)AZ) / 3.1415926f * 180.0f + ANGLE_CENTER_OFFSET;
+            float tMs = (float)(HAL_GetTick() - t0);
+            float val = -atan2f((float)AX, (float)AZ) / 3.1415926f * 180.0f + ANGLE_CENTER_OFFSET;
+            sum += val;
+            sumT += tMs;
+            sumTT += tMs * tMs;
+            sumTVal += tMs * val;
+            sumGy += (float)GY;
+            if (val < vmin) { vmin = val; }
+            if (val > vmax) { vmax = val; }
             good++;
         }
         HAL_Delay(10);
     }
-    HAL_NVIC_EnableIRQ(TIM6_DAC_IRQn);
 
     if (good < 80)
     {
+        HAL_NVIC_EnableIRQ(TIM6_DAC_IRQn);
         ImuFaultFlag = 1;
+        s_zeroTeachErr = 1u;
         return 0;                       /* IMU 读数不稳：不覆盖旧零点、不写 Flash */
     }
-    s_angleZeroTrim = sum / (float)good;
+    if ((vmax - vmin) > ZERO_TEACH_MAX_SPAN_DEG)
+    {
+        HAL_NVIC_EnableIRQ(TIM6_DAC_IRQn);
+        s_zeroTeachErr = 2u;
+        return 0;                       /* 示教 1s 内手抖/车身晃动过大：拒绝保存 */
+    }
+
+    mean = sum / (float)good;
+    if (!isfinite(mean) || fabsf(mean) > 15.0f)
+    {
+        HAL_NVIC_EnableIRQ(TIM6_DAC_IRQn);
+        s_zeroTeachErr = 3u;
+        return 0;                       /* 姿态离谱（超 ±15° 保护）：拒绝保存 */
+    }
+
+    /* v2.8.2：用直线回归估计 1s 内加速度角的倾斜角速度（°/s），从陀螺平均读数中扣除；
+       剩下的就是陀螺 Y 轴残余零漂。手扶缓慢倾斜也能扣掉真实转动，避免把转动写成零偏。 */
+    slopeDps = 0.0f;
+    {
+        float den = (float)good * sumTT - sumT * sumT;
+        if (den > 1.0f)
+        {
+            slopeDps = ((float)good * sumTVal - sumT * sum) / den * 1000.0f;
+        }
+    }
+    meanGy = sumGy / (float)good;
+    gyroRateDps = (meanGy - (float)GYRO_Y_OFFSET - s_gyroYBias) / GYRO_LSB_PER_DPS;
+    residualDps = gyroRateDps - slopeDps;
+    if (!isfinite(slopeDps) || !isfinite(residualDps) ||
+        fabsf(slopeDps) > ZERO_TEACH_MAX_RATE_DPS ||
+        fabsf(residualDps) > ZERO_TEACH_MAX_RATE_DPS)
+    {
+        HAL_NVIC_EnableIRQ(TIM6_DAC_IRQn);
+        s_zeroTeachErr = 2u;
+        return 0;                       /* 示教时手在晃动/倾斜太快：拒绝保存 */
+    }
+    newGyroBias = s_gyroYBias + residualDps * GYRO_LSB_PER_DPS;
+
+    /* v2.8.1：TIM6 保持关闭直到 Flash 写+校验完成，避免写 Flash 期间 ISR 使用半更新状态 */
+    if (!Control_SaveZero(mean))
+    {
+        HAL_NVIC_EnableIRQ(TIM6_DAC_IRQn);
+        s_zeroTeachErr = 4u;
+        return 0;                       /* 写 Flash 失败/校验不过：旧零点继续有效 */
+    }
+
+    s_angleZeroTrim = mean;
+    s_gyroYBias = newGyroBias;          /* v2.8.2：把陀螺残余零漂一起消掉，避免 A 被拉回原偏置 */
     Angle = 0.0f;                       /* 滤波器同步归零，避免示教瞬态 */
+    s_imuPrevAngle = 0.0f;
+    s_imuAngleValid = 0u;
     ImuFaultFlag = 0;                   /* 本次示教读到了足够有效样本，清故障状态 */
     /* v2.5：重新示教 = 重新标定，重心慢偏置估计也清零，下次站在平衡点再慢慢学 */
     s_angleTrim = 0.0f;
     s_trimClamped = 0;
     s_trimZeroing = 0;
-    Control_SaveZero();                 /* 写进内部 Flash，断电不丢 */
+    HAL_NVIC_EnableIRQ(TIM6_DAC_IRQn);  /* 状态全部更新完再恢复控制中断 */
     return 1;
 }
 
@@ -339,7 +580,10 @@ void Control_Init(void)
     SpeedPID.IntLeak = SPEED_INT_LEAK;    /* v1.8：泄漏积分，拉回漂移但攒不出振荡 */
 
     TrackPID.Kp = TRACK_KP;  TrackPID.Ki = TRACK_KI;  TrackPID.Kd = TRACK_KD;
-    TrackPID.OutMax = TRACK_OUT_MAX;  TrackPID.OutMin = TRACK_OUT_MIN;  TrackPID.OutOffset = 0;
+    s_trackSpeedMax = TRACK_SPEED_MAX;
+    s_trackOutMax = TRACK_OUT_MAX;
+    s_trackLostHoldTicks = TRACK_LOST_HOLD_TICKS;
+    TrackPID.OutMax = s_trackOutMax;  TrackPID.OutMin = -s_trackOutMax;  TrackPID.OutOffset = 0;
     TrackPID.ErrorIntMax = TRACK_INT_MAX;  TrackPID.ErrorIntMin = TRACK_INT_MIN;
     TrackPID.IntLeak = 1.0f;              /* 循迹环保持普通积分 */
 
@@ -800,6 +1044,9 @@ void Control_Loop(void)
             PID_Init(&TrackPID);
             s_trackLostTicks = 0;
             s_trackLostStopDone = 0;
+            /* v2.8：若先发了较快的 go 再开循迹，同样把当前速度指令压到循迹上限 */
+            if (s_speedCmd >  s_trackSpeedMax) { s_speedCmd =  s_trackSpeedMax; }
+            if (s_speedCmd < -s_trackSpeedMax) { s_speedCmd = -s_trackSpeedMax; }
         }
         else if (s_trackReq == 2u)
         {
@@ -840,11 +1087,12 @@ void Control_Loop(void)
 
                     {
                         float d = TrackPID.Out * TRACK_DIFF_SIGN;
-                        if (d > TRACK_OUT_MAX) { d = TRACK_OUT_MAX; }
-                        if (d < TRACK_OUT_MIN) { d = TRACK_OUT_MIN; }
+                        float outMax = s_trackOutMax;
+                        if (d >  outMax) { d =  outMax; }
+                        if (d < -outMax) { d = -outMax; }
                         d += (float)s_steerPWM;          /* 叠加手动 turn 微调 */
-                        if (d > TRACK_OUT_MAX) { d = TRACK_OUT_MAX; }
-                        if (d < TRACK_OUT_MIN) { d = TRACK_OUT_MIN; }
+                        if (d >  outMax) { d =  outMax; }
+                        if (d < -outMax) { d = -outMax; }
                         DifPWM = (int16_t)d;
                     }
                 }
@@ -858,17 +1106,37 @@ void Control_Loop(void)
                 }
                 else
                 {
-                    /* 丢线/模块离线：立即撤掉循迹差速（只留手动转向），连续丢线达阈值后受控停车 */
-                    PID_Init(&TrackPID);                 /* 清 PID 状态，重新压线时无微分冲击 */
-                    DifPWM = s_steerPWM;
+                    /* 丢线/模块离线：v2.8 前 s_trackLostHoldTicks 拍保持上一拍差速，桥接短盲区；
+                       超过保持拍立即撤掉循迹差速（只留手动转向），连续丢线达阈值后受控停车 */
                     if (!moving)
                     {
+                        PID_Init(&TrackPID);
+                        DifPWM = s_steerPWM;
                         s_trackLostTicks = 0;
                         s_trackLostStopDone = 0;
                     }
                     else
                     {
                         if (s_trackLostTicks < 250) { s_trackLostTicks++; }
+
+                        if (s_trackLostTicks <= s_trackLostHoldTicks)
+                        {
+                            /* 冻结上一拍 TrackPID（不积分、不清状态） */
+                            float d = TrackPID.Out * TRACK_DIFF_SIGN;
+                            float outMax = s_trackOutMax;
+                            if (d >  outMax) { d =  outMax; }
+                            if (d < -outMax) { d = -outMax; }
+                            d += (float)s_steerPWM;
+                            if (d >  outMax) { d =  outMax; }
+                            if (d < -outMax) { d = -outMax; }
+                            DifPWM = (int16_t)d;
+                        }
+                        else
+                        {
+                            PID_Init(&TrackPID);             /* 清 PID 状态，避免长时间丢线后带着旧积分/微分冲击 */
+                            DifPWM = s_steerPWM;
+                        }
+
                         if (s_trackLostTicks >= TRACK_LOST_STOP_TICKS)
                         {
                             if (!s_trackLostStopDone)

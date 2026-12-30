@@ -25,6 +25,9 @@
 #define GYRO_Y_OFFSET         0       // 【实测】陀螺仪 Y 轴零漂（原始值），静止时读 GY 填入
 #define ANGLE_CENTER_OFFSET   0.4f    // 【实测】机械中心角（度）：12-14 车自寻平衡点 A≈+0.4，offset 0.8-0.4=0.4
 #define FALL_ANGLE_LIMIT      50.0f   // 倒地保护角度（度），超过则停机
+#define ZERO_TEACH_MAX_SPAN_DEG 6.0f  // v2.8.1：示教1s内原始角度峰峰值超过此值判手抖/未扶稳，拒绝保存
+                                      //   6° 给手扶微晃留余量；若经常误报可放宽到 8°，但不要带到车上运动时示教
+#define ZERO_TEACH_MAX_RATE_DPS 2.0f  // v2.8.2：示教采样估计的倾斜角速度/陀螺残余零漂超过此值判未扶稳，拒绝保存
 
 /* ===================== IMU 松动/异常检测（v2.6）===================== */
 /* MPU6050 松动时可能：I2C 偶发失败、角度跳动、振动噪声。
@@ -108,27 +111,31 @@
 /* 用循迹偏差算差速；这里是"循迹纠偏"的小增益环。
    v2.7：闭环默认不启用（TRACK_ENABLE_DEFAULT=0），蓝牙 [line,1] 打开、[line,0] 关闭；
    关闭时 control.c 直接令 DifPWM = s_steerPWM，完全旁路循迹环，手动前进/后退/转弯与 v2.6 相同。 */
-#define TRACK_ENABLE_DEFAULT  0       // v2.7：默认关闭，先保持 v2.6 验证过的手动手感
-#define TRACK_KP              4.0f    // v2.7 循迹初始增益（[line,1] 后生效；可用 [slider,TrackKp,x] 在线调）
-                                      //   历史备注：2026-12-17 平衡阶段曾置 0
+#define TRACK_ENABLE_DEFAULT  0       // v2.8：默认关闭，先保持手动前进/后退/转弯的稳定手感
+/* v2.8：按物理仿真推荐的“鲁棒参数箱”落地（不是死值，全部可在线改）
+   仿真结论（6 种对象不确定性变体 × 6 类常规赛道，36/36 通过）：
+     TRACK_KP 14~18（首测 16）、TRACK_KD 4~8（首测 4）、速度 0.8~1.0 转/秒（首测 0.8）
+   速度 >=1.2 转/秒鲁棒性显著下降；1.0 转/秒要求 Kd>=4，因此默认就带一点阻尼。
+   实车可蓝牙 [slider,TrackKp,x] / [slider,TrackKd,x] / [slider,TrackSpeedMax,x] 在线微调。 */
+#define TRACK_KP              16.0f   // v2.8：仿真推荐区间 14~18，首测 16
 #define TRACK_KI              0.0f    // 位置环不加积分：弯道上会滞后 + 出弯超调
-                                      //   且本环已降到 10Hz，积分一旦加上，同样的 Ki 效果是
-                                      //   原来 20Hz 时的一半，改频率必须重新整定
-#define TRACK_KD              0.0f
-#define TRACK_OUT_MAX         50.0f   // 差速修正量限幅
+#define TRACK_KD              4.0f    // v2.8：仿真推荐区间 4~8，首测 4（超前校正/阻尼，补偿 100ms 周期滞后）
+#define TRACK_OUT_MAX         50.0f   // 差速修正量限幅（仿真保持 50；可用 [slider,TrackOutMax,x] 改 20~80）
 #define TRACK_OUT_MIN        (-50.0f)
 #define TRACK_INT_MAX         20.0f
 #define TRACK_INT_MIN        (-20.0f)
-#define TRACK_SPEED_MAX       1.5f    // v2.7：循迹模式下 go 速度上限（转/秒，约 0.31m/s），防过快脱线
-#define TRACK_LOST_STOP_TICKS 3       // v2.7：循迹模式连续丢线 3×100ms=300ms → Control_StopMove() 受控停车
+#define TRACK_SPEED_MAX       0.8f    // v2.8：首测 0.8 转/秒（约 0.16m/s）；鲁棒上限 1.0，可在线调到 <=1.0
+#define TRACK_SPEED_MAX_LIMIT 1.0f    // v2.8：循迹速度上限的运行时安全上限（仿真 1.1 以上余量很窄）
+#define TRACK_SPEED_MAX_MIN   0.2f    // v2.8：运行时最低速度上限
+#define TRACK_LOST_STOP_TICKS 3       // v2.8：循迹模式连续丢线 3×100ms=300ms → Control_StopMove() 受控停车
+#define TRACK_LOST_HOLD_TICKS 1       // v2.8：丢线首拍(100ms)保持上一拍舵量，桥接传感器瞬时盲区/抖动；0=立即撤舵
 #define TRACK_SAMPLE_PERIOD_MS 20     // v2.7：主循环灰度采样周期（约 28ms/次含 I2C 耗时）
 
-/* 差速方向：control.c 里 AvePWM 取了负号（对齐电机极性），DifPWM 是独立一路。
-   v2.7 按符号链静态推导：
-     线偏右(权重+ → error>0) → 需要右转(左轮快、右轮慢 → DifPWM>0)
-     TrackPID 输入 Target=0、Actual=error>0 → PID 输出 <0 → 必须乘 -1 才得到 DifPWM>0。
-   因此默认 (-1)；若实车低速验证仍越纠越偏（向黑线外侧跑），把这里改回 (+1) 再试。 */
-#define TRACK_DIFF_SIGN       (-1)
+/* 差速方向：control.c 里 LeftPWM=Ave+DifPWM/2，RightPWM=Ave-DifPWM/2。
+   v2.7 按符号链推导曾取 -1；v2.8 实车验证发现方向反了：
+     车在线右侧时本应左转，原来反而右转（向黑线外侧跑），另一侧同理。
+   实车实测把符号取反即可：改为 (+1)。若以后重新安装灰度排/电机线，需再用低速确认。 */
+#define TRACK_DIFF_SIGN       (+1)
 
 /* ===================== PWM 输出 ===================== */
 #define PWM_MAX               100     // 对应 CubeMX 里 ARR=100，占空比 0~100
