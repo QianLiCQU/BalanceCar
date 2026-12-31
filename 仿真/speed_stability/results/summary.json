@@ -1,0 +1,564 @@
+{
+  "firmware_params": {
+    "SPEED_KP": 1.0,
+    "SPEED_KI": 0.04,
+    "SPEED_KD": 0.0,
+    "SPEED_EMA_NEW": 0.25,
+    "SPEED_INT_WARMUP_TICKS": 40.0,
+    "SPEED_OUT_MAX": 4.0,
+    "SPEED_OUT_MIN": -4.0,
+    "SPEED_INT_MAX": 200.0,
+    "SPEED_INT_MIN": -200.0,
+    "SPEED_INT_LEAK": 1.0,
+    "SPEED_INT_DB": 0.02,
+    "SPEED_INT_RATE": 0.3,
+    "SPEED_ANGLE_SLEW": 0.2,
+    "SPEED_TARGET_RAMP": 0.04,
+    "SPEED_STOP_RAMP": 0.05,
+    "SPEED_TRIM_OUT_GUARD": 3.8,
+    "ANGLE_KP": 8.0,
+    "ANGLE_KI": 0.0,
+    "ANGLE_KD": 7.0,
+    "ANGLE_OUT_OFFSET": 3.0,
+    "ANGLE_OUT_MAX": 100.0
+  },
+  "nominal_plant": {
+    "m_body": 0.75,
+    "m_wheels": 0.25,
+    "l_com": 0.12,
+    "i_body": 0.02,
+    "wheel_radius": 0.0325,
+    "force_per_pwm": 0.11,
+    "deadband_pwm": 2.0,
+    "back_emf_n_per_mps": 0.3,
+    "motor_tau": 0.004,
+    "drag_viscous": 0.2,
+    "drag_coulomb": 0.025,
+    "pitch_damping": 0.01,
+    "slope_deg": 0.0,
+    "angle_bias_deg": 0.0,
+    "gyro_bias_dps": 0.0,
+    "imu_noise_deg": 0.03,
+    "enc_noise_rev_s": 0.01,
+    "accel_alpha": 0.01,
+    "gravity": 9.81
+  },
+  "scenarios": {
+    "nominal": {
+      "desc": "标称：0.5 rev/s 阶跃",
+      "old_v2.8.7": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": 9.419303455630738,
+        "steady_std_rev_s": 6.389419874242243,
+        "steady_max_abs_err": 22.967432831005045,
+        "steady_rmse": 10.971720943543371,
+        "overshoot_rev_s": 22.967432831005045,
+        "peak_rev_s": 23.467432831005045,
+        "rise_time_s": 0.37,
+        "steady_max_angle_deg": 35.617488531441225,
+        "max_angle_deg": 35.617488531441225
+      },
+      "new_v2.8.8": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": 0.5024706628534217,
+        "steady_std_rev_s": 0.006585733197299349,
+        "steady_max_abs_err": 0.020226270358458143,
+        "steady_rmse": 0.007033921856353561,
+        "overshoot_rev_s": 0.04157046595113656,
+        "peak_rev_s": 0.5415704659511366,
+        "rise_time_s": 1.73,
+        "steady_max_angle_deg": 0.020285806739207855,
+        "max_angle_deg": 0.587398950325162
+      }
+    },
+    "weak_motor": {
+      "desc": "弱电机（推力×0.75）",
+      "old_v2.8.7": {
+        "fell": 1.0,
+        "fall_time": 2.64,
+        "steady_mean_rev_s": 1.1522698765188781,
+        "steady_std_rev_s": 4.973413209453608,
+        "steady_max_abs_err": 8.7833297648993,
+        "steady_rmse": 5.016003881954398,
+        "overshoot_rev_s": 8.399069357624528,
+        "peak_rev_s": 8.899069357624528,
+        "rise_time_s": 0.41000000000000003,
+        "steady_max_angle_deg": 49.04391516704665,
+        "max_angle_deg": 49.04391516704665
+      },
+      "new_v2.8.8": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": 0.49486975593049176,
+        "steady_std_rev_s": 0.03851488321908179,
+        "steady_max_abs_err": 0.06588572036864926,
+        "steady_rmse": 0.03885505930496351,
+        "overshoot_rev_s": 0.08724969146625816,
+        "peak_rev_s": 0.5872496914662582,
+        "rise_time_s": 1.54,
+        "steady_max_angle_deg": 0.1551739136349157,
+        "max_angle_deg": 0.6433310687741923
+      }
+    },
+    "strong_motor": {
+      "desc": "强电机（推力×1.3）",
+      "old_v2.8.7": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": 5.051416279537346,
+        "steady_std_rev_s": 6.81800258743675,
+        "steady_max_abs_err": 21.25563388318598,
+        "steady_rmse": 8.197594124615575,
+        "overshoot_rev_s": 22.420055366489567,
+        "peak_rev_s": 22.920055366489567,
+        "rise_time_s": 0.33,
+        "steady_max_angle_deg": 37.726725819401324,
+        "max_angle_deg": 38.378966488230944
+      },
+      "new_v2.8.8": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": 0.49166392357150396,
+        "steady_std_rev_s": 0.008406544396147046,
+        "steady_max_abs_err": 0.028684023278388093,
+        "steady_rmse": 0.011838925580732386,
+        "overshoot_rev_s": 0.05586467596820166,
+        "peak_rev_s": 0.5558646759682017,
+        "rise_time_s": 2.29,
+        "steady_max_angle_deg": 0.02014027611508397,
+        "max_angle_deg": 0.5428491394967261
+      }
+    },
+    "high_drag": {
+      "desc": "高阻力（粘滞0.5/库仑0.06）",
+      "old_v2.8.7": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": 5.484115545645231,
+        "steady_std_rev_s": 4.8837051118182,
+        "steady_max_abs_err": 16.996044995096753,
+        "steady_rmse": 6.977964129424977,
+        "overshoot_rev_s": 16.996044995096753,
+        "peak_rev_s": 17.496044995096753,
+        "rise_time_s": 0.37,
+        "steady_max_angle_deg": 29.67456641791462,
+        "max_angle_deg": 29.67456641791462
+      },
+      "new_v2.8.8": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": 0.490447845601958,
+        "steady_std_rev_s": 0.00499067831697634,
+        "steady_max_abs_err": 0.02570509369905738,
+        "steady_rmse": 0.01077731523653133,
+        "overshoot_rev_s": 0.0978622393839017,
+        "peak_rev_s": 0.5978622393839017,
+        "rise_time_s": 1.47,
+        "steady_max_angle_deg": 0.017533474527170426,
+        "max_angle_deg": 0.6354852232562477
+      }
+    },
+    "low_drag": {
+      "desc": "低阻力（粘滞0.08/库仑0.01）",
+      "old_v2.8.7": {
+        "fell": 1.0,
+        "fall_time": 3.24,
+        "steady_mean_rev_s": 6.460476361638155,
+        "steady_std_rev_s": 10.89687329586826,
+        "steady_max_abs_err": 24.514226047179875,
+        "steady_rmse": 12.420512311650192,
+        "overshoot_rev_s": 24.514226047179875,
+        "peak_rev_s": 25.014226047179875,
+        "rise_time_s": 0.36,
+        "steady_max_angle_deg": 49.86921636086037,
+        "max_angle_deg": 49.86921636086037
+      },
+      "new_v2.8.8": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": 0.498387957715171,
+        "steady_std_rev_s": 0.0069360958366575425,
+        "steady_max_abs_err": 0.021054869430711998,
+        "steady_rmse": 0.00712096241974177,
+        "overshoot_rev_s": 0.05473453899421532,
+        "peak_rev_s": 0.5547345389942153,
+        "rise_time_s": 2.22,
+        "steady_max_angle_deg": 0.019596563275026586,
+        "max_angle_deg": 0.5798777194227748
+      }
+    },
+    "heavy_body": {
+      "desc": "重车身（0.9kg，l=0.11）",
+      "old_v2.8.7": {
+        "fell": 1.0,
+        "fall_time": 2.66,
+        "steady_mean_rev_s": 4.575670837310942,
+        "steady_std_rev_s": 5.924292327190256,
+        "steady_max_abs_err": 13.809246312590055,
+        "steady_rmse": 7.190850600041152,
+        "overshoot_rev_s": 13.809246312590055,
+        "peak_rev_s": 14.309246312590055,
+        "rise_time_s": 0.37,
+        "steady_max_angle_deg": 49.40214572547321,
+        "max_angle_deg": 49.40214572547321
+      },
+      "new_v2.8.8": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": 0.5133161580761816,
+        "steady_std_rev_s": 0.007754018990050314,
+        "steady_max_abs_err": 0.03431417365855782,
+        "steady_rmse": 0.015409246458147069,
+        "overshoot_rev_s": 0.03431417365855782,
+        "peak_rev_s": 0.5343141736585578,
+        "rise_time_s": 1.6600000000000001,
+        "steady_max_angle_deg": 0.035685720745340085,
+        "max_angle_deg": 0.639529506752818
+      }
+    },
+    "light_body": {
+      "desc": "轻车身（0.6kg，l=0.13）",
+      "old_v2.8.7": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": 13.020624588796174,
+        "steady_std_rev_s": 5.42372294069568,
+        "steady_max_abs_err": 24.269030925916077,
+        "steady_rmse": 13.644882213892355,
+        "overshoot_rev_s": 28.991583084606994,
+        "peak_rev_s": 29.491583084606994,
+        "rise_time_s": 0.36,
+        "steady_max_angle_deg": 11.118482602772625,
+        "max_angle_deg": 38.14175131698746
+      },
+      "new_v2.8.8": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": 0.495101390820292,
+        "steady_std_rev_s": 0.00804225158509105,
+        "steady_max_abs_err": 0.025298998780754534,
+        "steady_rmse": 0.009416697003377546,
+        "overshoot_rev_s": 0.055155691289004216,
+        "peak_rev_s": 0.5551556912890042,
+        "rise_time_s": 2.19,
+        "steady_max_angle_deg": 0.018779722913863622,
+        "max_angle_deg": 0.5320055995139593
+      }
+    },
+    "angle_bias_+0.6": {
+      "desc": "姿态零点 +0.6°",
+      "old_v2.8.7": {
+        "fell": 1.0,
+        "fall_time": 3.0700000000000003,
+        "steady_mean_rev_s": -5.685018417388573,
+        "steady_std_rev_s": 5.3922775942009435,
+        "steady_max_abs_err": 15.52948504027463,
+        "steady_rmse": 8.205553636187954,
+        "overshoot_rev_s": 10.031145776156826,
+        "peak_rev_s": 10.531145776156826,
+        "rise_time_s": 0.42,
+        "steady_max_angle_deg": 49.580134161789715,
+        "max_angle_deg": 49.580134161789715
+      },
+      "new_v2.8.8": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": 0.5003278442034979,
+        "steady_std_rev_s": 0.010344422740851887,
+        "steady_max_abs_err": 0.03221278371773495,
+        "steady_rmse": 0.010349616594986542,
+        "overshoot_rev_s": 0.07621306970732555,
+        "peak_rev_s": 0.5762130697073256,
+        "rise_time_s": 5.09,
+        "steady_max_angle_deg": 0.030235831176866193,
+        "max_angle_deg": 1.2076663350643644
+      }
+    },
+    "angle_bias_-0.6": {
+      "desc": "姿态零点 -0.6°",
+      "old_v2.8.7": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": 5.864131211578182,
+        "steady_std_rev_s": 6.171757838455097,
+        "steady_max_abs_err": 23.73886888785217,
+        "steady_rmse": 8.177071509505048,
+        "overshoot_rev_s": 31.362080645207588,
+        "peak_rev_s": 31.862080645207588,
+        "rise_time_s": 0.34,
+        "steady_max_angle_deg": 36.74175325424289,
+        "max_angle_deg": 36.74175325424289
+      },
+      "new_v2.8.8": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": 0.49650262173951465,
+        "steady_std_rev_s": 0.02412513276821082,
+        "steady_max_abs_err": 0.07421585568058364,
+        "steady_rmse": 0.024377319085180694,
+        "overshoot_rev_s": 0.6978985392822508,
+        "peak_rev_s": 1.1978985392822508,
+        "rise_time_s": 0.35000000000000003,
+        "steady_max_angle_deg": 0.07391245702451424,
+        "max_angle_deg": 1.6453011617401452
+      }
+    },
+    "slope_up_1deg": {
+      "desc": "上坡 1°",
+      "old_v2.8.7": {
+        "fell": 1.0,
+        "fall_time": 2.67,
+        "steady_mean_rev_s": 7.574551497570867,
+        "steady_std_rev_s": 5.990965872731559,
+        "steady_max_abs_err": 17.232860104137433,
+        "steady_rmse": 9.270434239021192,
+        "overshoot_rev_s": 17.232860104137433,
+        "peak_rev_s": 17.732860104137433,
+        "rise_time_s": 0.36,
+        "steady_max_angle_deg": 49.7144930884817,
+        "max_angle_deg": 49.7144930884817
+      },
+      "new_v2.8.8": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": 0.497464951613993,
+        "steady_std_rev_s": 0.005500094587111108,
+        "steady_max_abs_err": 0.021520307329902344,
+        "steady_rmse": 0.0060561960657301754,
+        "overshoot_rev_s": 0.18789836856706976,
+        "peak_rev_s": 0.6878983685670698,
+        "rise_time_s": 0.98,
+        "steady_max_angle_deg": 0.02941293165723807,
+        "max_angle_deg": 0.736686280719684
+      }
+    },
+    "slope_down_1deg": {
+      "desc": "下坡 1°",
+      "old_v2.8.7": {
+        "fell": 1.0,
+        "fall_time": 6.83,
+        "steady_mean_rev_s": -3.2399685984926494,
+        "steady_std_rev_s": 5.4060728568608205,
+        "steady_max_abs_err": 16.96112593680357,
+        "steady_rmse": 6.573658711204772,
+        "overshoot_rev_s": 10.102412800329065,
+        "peak_rev_s": 10.602412800329065,
+        "rise_time_s": 0.37,
+        "steady_max_angle_deg": 49.489307551423,
+        "max_angle_deg": 49.489307551423
+      },
+      "new_v2.8.8": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": 0.5093737985594519,
+        "steady_std_rev_s": 0.012819201329127323,
+        "steady_max_abs_err": 0.03681164055253605,
+        "steady_rmse": 0.01588080672226323,
+        "overshoot_rev_s": 0.06563332255574039,
+        "peak_rev_s": 0.5656333225557404,
+        "rise_time_s": 2.66,
+        "steady_max_angle_deg": 0.061347855965190004,
+        "max_angle_deg": 0.5129660908929036
+      }
+    },
+    "deadband_3pwm": {
+      "desc": "电机死区 3 PWM",
+      "old_v2.8.7": {
+        "fell": 1.0,
+        "fall_time": 9.77,
+        "steady_mean_rev_s": 6.216376994217053,
+        "steady_std_rev_s": 6.937203184857416,
+        "steady_max_abs_err": 17.179361359432004,
+        "steady_rmse": 8.988979584358274,
+        "overshoot_rev_s": 25.4593479210719,
+        "peak_rev_s": 25.9593479210719,
+        "rise_time_s": 0.38,
+        "steady_max_angle_deg": 49.86493863594331,
+        "max_angle_deg": 49.86493863594331
+      },
+      "new_v2.8.8": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": 0.48939083605605954,
+        "steady_std_rev_s": 0.0050192492687385105,
+        "steady_max_abs_err": 0.023091918991413052,
+        "steady_rmse": 0.011736576281485942,
+        "overshoot_rev_s": 0.10304120190331567,
+        "peak_rev_s": 0.6030412019033157,
+        "rise_time_s": 1.31,
+        "steady_max_angle_deg": 0.02202426617614522,
+        "max_angle_deg": 0.8281671736781363
+      }
+    },
+    "encoder_noise": {
+      "desc": "编码器噪声 0.03 rev/s",
+      "old_v2.8.7": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": 9.454390531988,
+        "steady_std_rev_s": 9.852096917487263,
+        "steady_max_abs_err": 30.8685389436252,
+        "steady_rmse": 13.31333630127769,
+        "overshoot_rev_s": 30.8685389436252,
+        "peak_rev_s": 31.3685389436252,
+        "rise_time_s": 0.37,
+        "steady_max_angle_deg": 37.19674811097552,
+        "max_angle_deg": 37.19674811097552
+      },
+      "new_v2.8.8": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": 0.4991924774492781,
+        "steady_std_rev_s": 0.015128879495964384,
+        "steady_max_abs_err": 0.04782426115224747,
+        "steady_rmse": 0.015150415422467334,
+        "overshoot_rev_s": 0.061313889071782035,
+        "peak_rev_s": 0.561313889071782,
+        "rise_time_s": 1.83,
+        "steady_max_angle_deg": 0.0769236545287434,
+        "max_angle_deg": 0.6058002065142167
+      }
+    },
+    "push_forward": {
+      "desc": "4.0s 前推 0.3N×0.15s",
+      "old_v2.8.7": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": 5.021375793108628,
+        "steady_std_rev_s": 5.534040368060832,
+        "steady_max_abs_err": 18.263207455668756,
+        "steady_rmse": 7.146218710467482,
+        "overshoot_rev_s": 19.038812351713172,
+        "peak_rev_s": 19.538812351713172,
+        "rise_time_s": 0.37,
+        "steady_max_angle_deg": 32.95410133299408,
+        "max_angle_deg": 34.81552747881082
+      },
+      "new_v2.8.8": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": 0.4864438414687771,
+        "steady_std_rev_s": 0.010453372751700161,
+        "steady_max_abs_err": 0.043800666767886076,
+        "steady_rmse": 0.017118482292821237,
+        "overshoot_rev_s": 0.19211800041037297,
+        "peak_rev_s": 0.692118000410373,
+        "rise_time_s": 1.73,
+        "steady_max_angle_deg": 0.04473220428778164,
+        "max_angle_deg": 0.587398950325162
+      }
+    },
+    "push_backward": {
+      "desc": "4.0s 后拉 0.3N×0.15s",
+      "old_v2.8.7": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": 12.004063330522904,
+        "steady_std_rev_s": 7.256133230335471,
+        "steady_max_abs_err": 25.48669660897625,
+        "steady_rmse": 13.601284592605962,
+        "overshoot_rev_s": 25.48669660897625,
+        "peak_rev_s": 25.98669660897625,
+        "rise_time_s": 0.37,
+        "steady_max_angle_deg": 36.46661547765841,
+        "max_angle_deg": 36.46661547765841
+      },
+      "new_v2.8.8": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": 0.48907941944961314,
+        "steady_std_rev_s": 0.019509141476715015,
+        "steady_max_abs_err": 0.05588789857671761,
+        "steady_rmse": 0.022357676102760952,
+        "overshoot_rev_s": 0.36849617460743744,
+        "peak_rev_s": 0.8684961746074374,
+        "rise_time_s": 1.73,
+        "steady_max_angle_deg": 0.08913815402461998,
+        "max_angle_deg": 0.7405072376272664
+      }
+    },
+    "reverse_cmd": {
+      "desc": "反向 -0.5 rev/s",
+      "old_v2.8.7": {
+        "fell": 1.0,
+        "fall_time": 9.47,
+        "steady_mean_rev_s": -4.597926129236725,
+        "steady_std_rev_s": 6.103820020196247,
+        "steady_max_abs_err": 15.164444294740367,
+        "steady_rmse": 7.351844489625007,
+        "overshoot_rev_s": 22.48319051942504,
+        "peak_rev_s": -22.98319051942504,
+        "rise_time_s": 0.52,
+        "steady_max_angle_deg": 49.64161612913679,
+        "max_angle_deg": 49.64161612913679
+      },
+      "new_v2.8.8": {
+        "fell": 0.0,
+        "fall_time": NaN,
+        "steady_mean_rev_s": -0.5074825581996084,
+        "steady_std_rev_s": 0.0072589476775474825,
+        "steady_max_abs_err": 0.02430374772408095,
+        "steady_rmse": 0.010425017918253083,
+        "overshoot_rev_s": 0.04951369881364054,
+        "peak_rev_s": -0.5495136988136405,
+        "rise_time_s": 2.02,
+        "steady_max_angle_deg": 0.023394106116090205,
+        "max_angle_deg": 0.5983702251315377
+      }
+    }
+  },
+  "stop_test": {
+    "old_v2.8.7": {
+      "fell": 0.0,
+      "fall_time": NaN,
+      "steady_mean_rev_s": 3.1996270825475404,
+      "steady_std_rev_s": 5.914818660183135,
+      "steady_max_abs_err": 16.54553625783153,
+      "steady_rmse": 6.501774078486177,
+      "overshoot_rev_s": 19.514425706676356,
+      "peak_rev_s": 20.014425706676356,
+      "rise_time_s": 0.37,
+      "steady_max_angle_deg": 34.29550166576777,
+      "max_angle_deg": 34.81552747881082,
+      "final_speed_mean": 9.438497619240477,
+      "final_speed_abs_max": 20.014425706676356,
+      "final_angle_abs_max": 34.49126086680211,
+      "stop_overshoot": 20.014425706676356
+    },
+    "new_v2.8.8": {
+      "fell": 0.0,
+      "fall_time": NaN,
+      "steady_mean_rev_s": 0.02570039157402366,
+      "steady_std_rev_s": 0.024387702748891887,
+      "steady_max_abs_err": 0.5441759120486935,
+      "steady_rmse": 0.4749261822624678,
+      "overshoot_rev_s": 0.05504952321664203,
+      "peak_rev_s": 0.555049523216642,
+      "rise_time_s": 1.73,
+      "steady_max_angle_deg": 0.10228100408171578,
+      "max_angle_deg": 0.587398950325162,
+      "final_speed_mean": 0.01740723439914926,
+      "final_speed_abs_max": 0.08094630679232531,
+      "final_angle_abs_max": 0.09224294821906158,
+      "stop_overshoot": 0.555049523216642
+    }
+  },
+  "monte_carlo": {
+    "seed": 20261231,
+    "n": 80,
+    "passed": 80,
+    "pass_rate": 1.0,
+    "fell": 0,
+    "mean_min": 0.47765770417345665,
+    "mean_max": 0.5194254628129624,
+    "mean_avg": 0.49808046891344837,
+    "std_median": 0.00966768932301212,
+    "std_p95": 0.0421121978122346,
+    "max_abs_err_p95": 0.07644959431099091,
+    "max_angle_max": 1.7973167640027121,
+    "overshoot_max": 0.6240585983240459,
+    "criteria": "no fall; |mean-0.5|<=0.03; std<=0.06; max|err|<=0.15 (window 8-12s)"
+  }
+}

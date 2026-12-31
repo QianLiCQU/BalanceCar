@@ -83,6 +83,8 @@ static volatile uint8_t s_trackLostStopDone = 0;
 static volatile float   s_trackSpeedMax = TRACK_SPEED_MAX;          /* v2.8：运行时速度上限 */
 static volatile float   s_trackOutMax = TRACK_OUT_MAX;             /* v2.8：运行时差速限幅 */
 static volatile uint8_t s_trackLostHoldTicks = TRACK_LOST_HOLD_TICKS; /* v2.8：丢线保持拍数 */
+static float            s_trackDiffCmd = 0.0f;     /* v2.8.11：斜率平滑后的循迹差速（PWM） */
+static float            s_trackSpeedScale = 1.0f;  /* v2.8.13：转弯时速度目标放宽比例 0~1（仅循迹时乘到 s_speedCmd 上） */
 
 /* ---------------- 零点掉电保存（内部 Flash 双扇区 A/B 备份） ----------------
    v2.8.1：原实现只写扇区 11 且不检查 HAL 返回值，擦写失败时仍显示 ZERO OK，
@@ -539,9 +541,10 @@ static uint8_t TaskVertexTarget(uint8_t task)
 static uint16_t vertexBeepTimer = 0;
 static float    lastVertexOdometer = -10000.0f;
 
-/* v2.4 速度平滑值（刹车判定用）+ 前进起步助推状态 */
+/* v2.4 速度平滑值（常规环刹车判定用）+ 前进起步助推状态
+   v2.8.9 循迹专用匀速环状态（仅 s_trackEnabled 且行驶时使用） */
 static float    s_speedFilt = 0.0f;
-static uint8_t  s_startKick = 0;          /* 1=正在起步助推 */
+static uint8_t  s_startKick = 0;          /* 1=正在起步助推（常规环） */
 static uint16_t s_startKickTicks = 0;
 static float    s_speedCmdLast = 0.0f;
 
@@ -588,6 +591,7 @@ void Control_Init(void)
     TrackPID.IntLeak = 1.0f;              /* 循迹环保持普通积分 */
 
     PID_Init(&AnglePID);  PID_Init(&SpeedPID);  PID_Init(&TrackPID);
+    s_speedFilt = 0.0f;  s_startKick = 0;  s_startKickTicks = 0;  s_speedCmdLast = 0.0f;
     Control_LoadZero();               /* 恢复上次示教的角度零点（若有） */
     ImuFaultFlag = 0;  ImuNoisyFlag = 0;  ImuInitFailFlag = 0;
     s_imuErrCnt = 0;  s_imuNoisyHold = 0;  s_imuAngleValid = 0;  s_imuPrevAngle = Angle;
@@ -602,6 +606,7 @@ void Control_Init(void)
     s_trackReq = 0;
     s_trackLostTicks = 0;
     s_trackLostStopDone = 0;
+    s_trackDiffCmd = 0.0f;
     RunFlag = 0;  CarState = CAR_IDLE;
 }
 
@@ -621,6 +626,7 @@ void Control_Start(void)
        必须启动后再发 [line,1] 才开始循迹前进 */
     s_trackEnabled = 0;  s_trackReq = 0;
     s_trackLostTicks = 0;  s_trackLostStopDone = 0;
+    s_trackDiffCmd = 0.0f;  s_trackSpeedScale = 1.0f;
     TrackPID.Out = 0.0f;
     /* v2.5：重新启动时清 IMU 故障/噪声计数，让修好/重新固定后的传感器可重新学习；
        若仍然读失败，50ms 后会再次触发硬停。 */
@@ -641,6 +647,7 @@ void Control_Stop(void)
     s_trimSettle = 0;
     s_trackLostTicks = 0;
     s_trackLostStopDone = 0;
+    s_trackDiffCmd = 0.0f;  s_trackSpeedScale = 1.0f;
     s_speedCmd = 0.0f;  s_steerPWM = 0;
     /* v2.8.6：关闭 K1 停止后不记忆任何运动指令（含循迹模式），下次启动须重新发 [line,1] */
     s_trackEnabled = 0;  s_trackReq = 0;
@@ -746,8 +753,29 @@ static void Speed_Update(void)
 static void Motor_Output(void)
 {
 #if MOTOR_OUTPUT_ENABLE
-    LeftPWM  = (int16_t)(AvePWM + DifPWM / 2);
-    RightPWM = (int16_t)(AvePWM - DifPWM / 2);
+#if TRACK_BRAKE_STEER_ENABLE
+    if (s_trackEnabled)
+    {
+        /* v2.8.13：循迹时外侧不补、内侧减速/反转。左右差速幅值仍为 |DifPWM|，
+           但不再把 |DifPWM|/2 直接加到外侧轮上；平均速度交给原有速度环闭环。 */
+        if (DifPWM >= 0)
+        {
+            LeftPWM  = AvePWM;
+            RightPWM = (int16_t)(AvePWM - DifPWM);
+        }
+        else
+        {
+            LeftPWM  = (int16_t)(AvePWM + DifPWM);
+            RightPWM = AvePWM;
+        }
+    }
+    else
+#endif
+    {
+        /* 非循迹：保持手动前进/后退/转弯原有对称混控，不改手感 */
+        LeftPWM  = (int16_t)(AvePWM + DifPWM / 2);
+        RightPWM = (int16_t)(AvePWM - DifPWM / 2);
+    }
 
     /* 保守限幅：调试阶段把最大占空比压到 PWM_LIMIT_TEST */
     if (LeftPWM  >  PWM_LIMIT_TEST) LeftPWM  =  PWM_LIMIT_TEST;
@@ -840,13 +868,14 @@ void Control_Loop(void)
         if (s_stopMoveReq)
         {
             s_stopMoveReq = 0;
-            s_speedFilt = AveSpeed;         /* 用当前速度对齐 EMA，不留下旧方向 */
+            s_speedFilt = AveSpeed;          /* 用当前速度对齐 EMA，不留下旧方向 */
             s_startKick = 0;
             s_startKickTicks = 0;
             s_speedCmdLast = 0.0f;
             SpeedPID.ErrorInt = 0.0f;
-            SpeedPID.Out = 0.0f;            /* 本拍 PID_Update 会重新算，只是清旧显示 */
-            DifPWM = 0;                     /* 清掉上一段转向差速 */
+            SpeedPID.Out = 0.0f;
+            s_trackDiffCmd = 0.0f;
+            DifPWM = 0;                      /* 清掉上一段转向差速 */
         }
 
         /* v2.5：蓝牙 [trim,1/0] 请求在 ISR 里统一处理（见 Control_SetTrimEnable） */
@@ -895,19 +924,25 @@ void Control_Loop(void)
 
         if (RunFlag)
         {
-            /* 目标速度斜坡：加速用 SPEED_TARGET_RAMP（1转/s²），
-               指令为0（停车）时用更快但受限的 SPEED_STOP_RAMP 受控减速。 */
+            /* v2.8.12：循迹自动前进（[line,1] 的 0.5 转/秒）与手动 [go,0.5] 完全共用
+               同一套常规速度环代码：同样的 SPEED_* 参数、目标斜坡、分段刹车、起步助推和 trim。
+               v2.8.13：仅在循迹开启时按黑线偏差把“速度目标”乘 s_trackSpeedScale（转弯放宽、回正慢慢恢复），
+               环路、参数、直立环均不改；非循迹模式 s_trackSpeedScale 始终为 1。 */
+            float speedGoal = s_speedCmd;
+            if (s_trackEnabled) { speedGoal *= s_trackSpeedScale; }
+
+            /* 目标速度斜坡：常规环用 0.05/50ms；指令为0（停车）时用受控减速斜坡。 */
             {
-                float ramp = (s_speedCmd == 0.0f) ? SPEED_STOP_RAMP : SPEED_TARGET_RAMP;
-                if (SpeedPID.Target < s_speedCmd)
+                float ramp = (speedGoal == 0.0f) ? SPEED_STOP_RAMP : SPEED_TARGET_RAMP;
+                if (SpeedPID.Target < speedGoal)
                 {
                     SpeedPID.Target += ramp;
-                    if (SpeedPID.Target > s_speedCmd) { SpeedPID.Target = s_speedCmd; }
+                    if (SpeedPID.Target > speedGoal) { SpeedPID.Target = speedGoal; }
                 }
-                else if (SpeedPID.Target > s_speedCmd)
+                else if (SpeedPID.Target > speedGoal)
                 {
                     SpeedPID.Target -= ramp;
-                    if (SpeedPID.Target < s_speedCmd) { SpeedPID.Target = s_speedCmd; }
+                    if (SpeedPID.Target < speedGoal) { SpeedPID.Target = speedGoal; }
                 }
             }
 
@@ -922,72 +957,68 @@ void Control_Loop(void)
                 s_trimSettle = 0;
             }
 
-            /* 速度环 → 角度目标（串级） */
+            /* 速度环 → 角度目标（v2.8.12：循迹自动前进与手动 go 共用 v2.8.7 常规速度环） */
             SpeedPID.Actual = AveSpeed;
             PID_Update(&SpeedPID);
 
-            /* v2.0 超速分段刹车：速度误差超过死区（SPEED_BRAKE_DB）后，
-               在普通比例之上追加一份大力道，误差越大刹车越狠；
-               静止/小扰动时误差不超死区，完全不插手——
-               站立手感不受高增益影响（v1.6/v1.7 整体加增益站着抖的教训）。
-               刹车方式 = 请求更大的后仰角，由平衡环执行，本身不超 6° 上限。
-               v2.1：刹车改用"平滑速度"判定（指数平均），滤掉编码器毛刺——
-               毛刺只闪一拍，真被推是持续快，站立抽搐因此消除 */
-            {
-                float e_fast = SpeedPID.Target - AveSpeed;   /* 瞬时误差，基础 P 用 */
-                float e, ae;
+                /* v2.0 超速分段刹车：速度误差超过死区（SPEED_BRAKE_DB）后，
+                   在普通比例之上追加一份大力道，误差越大刹车越狠；
+                   静止/小扰动时误差不超死区，完全不插手——
+                   站立手感不受高增益影响（v1.6/v1.7 整体加增益站着抖的教训）。
+                   刹车方式 = 请求更大的后仰角，由平衡环执行，本身不超 6° 上限。
+                   刹车改用平滑速度判定（指数平均），滤掉编码器毛刺——真被推是持续快。 */
+                {
+                    float e_fast = SpeedPID.Target - AveSpeed;   /* 瞬时误差，基础 P 用 */
+                    float e, ae;
 
-                /* v2.5：过零/换向时 EMA 还停在旧方向的话，先把它对齐到实际速度，
-                   避免 stop 后瞬时速度已经反向、滤波速度仍为正，brake 反而加力 */
-                if ((AveSpeed > 0.0f && s_speedFilt < 0.0f) ||
-                    (AveSpeed < 0.0f && s_speedFilt > 0.0f))
-                {
-                    s_speedFilt = AveSpeed;
+                    /* 过零/换向时 EMA 还停在旧方向的话，先对齐到实际速度 */
+                    if ((AveSpeed > 0.0f && s_speedFilt < 0.0f) ||
+                        (AveSpeed < 0.0f && s_speedFilt > 0.0f))
+                    {
+                        s_speedFilt = AveSpeed;
+                    }
+                    s_speedFilt = s_speedFilt * 0.6f + AveSpeed * 0.4f;  /* 平滑速度 */
+                    e  = SpeedPID.Target - s_speedFilt;
+                    ae = fabsf(e);
+                    /* 只有快/慢误差同号时才追加 brake；过零瞬间异号 = 滤波滞后 */
+                    if (ae > SPEED_BRAKE_DB &&
+                        ((e_fast > 0.0f && e > 0.0f) ||
+                         (e_fast < 0.0f && e < 0.0f)))
+                    {
+                        float extra = (ae - SPEED_BRAKE_DB) * SPEED_BRAKE_KP;
+                        SpeedPID.Out += (e > 0) ? extra : -extra;
+                        if (SpeedPID.Out > SpeedPID.OutMax) { SpeedPID.Out = SpeedPID.OutMax; }
+                        if (SpeedPID.Out < SpeedPID.OutMin) { SpeedPID.Out = SpeedPID.OutMin; }
+                    }
                 }
-                s_speedFilt = s_speedFilt * 0.6f + AveSpeed * 0.4f;  /* 平滑速度 */
-                e  = SpeedPID.Target - s_speedFilt;
-                ae = fabsf(e);
-                /* v2.5：只有快/慢误差同号时才追加 brake；过零瞬间异号 = 滤波滞后，
-                   此时让基础 P 单独把速度拉回零，避免反向过冲 */
-                if (ae > SPEED_BRAKE_DB &&
-                    ((e_fast > 0.0f && e > 0.0f) ||
-                     (e_fast < 0.0f && e < 0.0f)))
-                {
-                    float extra = (ae - SPEED_BRAKE_DB) * SPEED_BRAKE_KP;
-                    SpeedPID.Out += (e > 0) ? extra : -extra;
-                    if (SpeedPID.Out > SpeedPID.OutMax) SpeedPID.Out = SpeedPID.OutMax;
-                    if (SpeedPID.Out < SpeedPID.OutMin) SpeedPID.Out = SpeedPID.OutMin;
-                }
-            }
 
-            /* v2.4 前进起步助推：收到 go（0→正指令）时开始，静摩擦卡住起步时
-               额外多给一份前倾角；平滑速度起来或超时即撤掉。只加在前进方向，
-               站立（s_speedCmd=0）和匀速阶段都不参与 */
-            if (s_speedCmdLast <= 0.05f && s_speedCmd > 0.05f)
-            {
-                s_startKick = 1;  s_startKickTicks = 0;
-            }
-            if (s_speedCmd <= 0.05f) { s_startKick = 0; }
-            s_speedCmdLast = s_speedCmd;
+                /* v2.4 前进起步助推：收到 go（0→正指令）时开始，平滑速度起来或超时即撤掉。
+                   只加在前进方向，站立（s_speedCmd=0）和匀速阶段都不参与 */
+                if (s_speedCmdLast <= 0.05f && s_speedCmd > 0.05f)
+                {
+                    s_startKick = 1;  s_startKickTicks = 0;
+                }
+                if (s_speedCmd <= 0.05f) { s_startKick = 0; }
+                s_speedCmdLast = s_speedCmd;
 
-            if (s_startKick)
-            {
-                if (s_speedFilt >= SPEED_START_KICK_DONE ||
-                    s_startKickTicks >= SPEED_START_KICK_TIMEOUT)
+                if (s_startKick)
                 {
-                    s_startKick = 0;               /* 已起起来/超时：撤助推 */
+                    if (s_speedFilt >= SPEED_START_KICK_DONE ||
+                        s_startKickTicks >= SPEED_START_KICK_TIMEOUT)
+                    {
+                        s_startKick = 0;               /* 已起起来/超时：撤助推 */
+                    }
+                    else
+                    {
+                        SpeedPID.Out += SPEED_START_KICK_DEG;
+                        if (SpeedPID.Out > SpeedPID.OutMax) { SpeedPID.Out = SpeedPID.OutMax; }
+                        s_startKickTicks++;
+                    }
                 }
-                else
-                {
-                    SpeedPID.Out += SPEED_START_KICK_DEG;
-                    if (SpeedPID.Out > SpeedPID.OutMax) { SpeedPID.Out = SpeedPID.OutMax; }
-                    s_startKickTicks++;
-                }
-            }
-            /* v2.5：重心/配平慢速自整定。
-               纯 P 速度环在固定重心偏置下只能靠稳态速度误差换配平角；
-               这里把慢偏置 s_angleTrim 叠加到角度目标，只在：
-                 - 零速命令（站立/stop 后），不在 go
+
+            /* v2.5/v2.8.9：重心/配平慢速自整定（SPEED_TRIM_ENABLE 默认 1 自动开启）。
+               把慢偏置 s_angleTrim 叠加到角度目标，只在：
+                 - 零速命令（站立/stop 后）
                  - 速度环输出未接近饱和（抗饱和）
                  - 速度误差在 0.08~1.0 rev/s（小抖动/大瞬态都不学）
                  - |Angle| < 15°、无起步助推、IMU 无读失败/噪声
@@ -1023,8 +1054,9 @@ void Control_Loop(void)
 
                 {
                     float angleCmd = SpeedPID.Out + s_angleTrim;
-                    if (angleCmd > SpeedPID.OutMax) { angleCmd = SpeedPID.OutMax; }
-                    if (angleCmd < SpeedPID.OutMin) { angleCmd = SpeedPID.OutMin; }
+                    float outLim = SpeedPID.OutMax;
+                    if (angleCmd > outLim) { angleCmd = outLim; }
+                    if (angleCmd < -outLim) { angleCmd = -outLim; }
                     AnglePID.Target = angleCmd;
                 }
             }
@@ -1052,7 +1084,9 @@ void Control_Loop(void)
             PID_Init(&TrackPID);
             s_trackLostTicks = 0;
             s_trackLostStopDone = 0;
-            /* v2.8.6：开启循迹即自动前进 0.6 转/秒；只允许在 K1 已启动的运动模式下触发，
+            s_trackDiffCmd = 0.0f;
+            s_trackSpeedScale = 1.0f;
+            /* v2.8.6：开启循迹即自动前进 0.5 转/秒；只允许在 K1 已启动的运动模式下触发，
                停止状态不缓存请求，下次 K1 启动仍保持站立 */
             if (RunFlag)
             {
@@ -1073,6 +1107,8 @@ void Control_Loop(void)
             PID_Init(&TrackPID);
             s_trackLostTicks = 0;
             s_trackLostStopDone = 0;
+            s_trackDiffCmd = 0.0f;
+            s_trackSpeedScale = 1.0f;
             DifPWM = s_steerPWM;        /* 关闭循迹：仅保留手动转向差速 */
             if (RunFlag) { Control_StopMove(); }   /* v2.8.5：退出循迹自动前进时受控停车，避免无循迹继续直冲 */
         }
@@ -1086,6 +1122,8 @@ void Control_Loop(void)
                 DifPWM = s_steerPWM;
                 s_trackLostTicks = 0;
                 s_trackLostStopDone = 0;
+                s_trackDiffCmd = 0.0f;
+                s_trackSpeedScale = 1.0f;
             }
             else
             {
@@ -1105,20 +1143,31 @@ void Control_Loop(void)
                     PID_Update(&TrackPID);
 
                     {
-                        float d = TrackPID.Out * TRACK_DIFF_SIGN;
                         float outMax = s_trackOutMax;
-                        if (d >  outMax) { d =  outMax; }
-                        if (d < -outMax) { d = -outMax; }
-                        d += (float)s_steerPWM;          /* 叠加手动 turn 微调 */
+                        float target = TrackPID.Out * TRACK_DIFF_SIGN;
+                        float delta, d;
+
+                        if (target >  outMax) { target =  outMax; }
+                        if (target < -outMax) { target = -outMax; }
+
+                        /* v2.8.11：差速每 100ms 最多变化 TRACK_DIFF_SLEW，传感器跳变不再猛打 */
+                        delta = target - s_trackDiffCmd;
+                        if (delta >  TRACK_DIFF_SLEW) { delta =  TRACK_DIFF_SLEW; }
+                        if (delta < -TRACK_DIFF_SLEW) { delta = -TRACK_DIFF_SLEW; }
+                        s_trackDiffCmd += delta;
+
+                        d = s_trackDiffCmd + (float)s_steerPWM;   /* 叠加手动 turn 微调 */
                         if (d >  outMax) { d =  outMax; }
                         if (d < -outMax) { d = -outMax; }
                         DifPWM = (int16_t)d;
+                        /* v2.8.12：前进速度环与手动 go 相同；v2.8.13 仅在转弯偏差大时由下方比例临时放宽速度目标 */
                     }
                 }
                 else if (mask != 0u)
                 {
                     /* 压线但车静止：不扭轮，只保持待命（OLED 仍显示位图/偏差） */
                     PID_Init(&TrackPID);
+                    s_trackDiffCmd = 0.0f;
                     DifPWM = s_steerPWM;
                     s_trackLostTicks = 0;
                     s_trackLostStopDone = 0;
@@ -1130,6 +1179,7 @@ void Control_Loop(void)
                     if (!moving)
                     {
                         PID_Init(&TrackPID);
+                        s_trackDiffCmd = 0.0f;
                         DifPWM = s_steerPWM;
                         s_trackLostTicks = 0;
                         s_trackLostStopDone = 0;
@@ -1140,8 +1190,8 @@ void Control_Loop(void)
 
                         if (s_trackLostTicks <= s_trackLostHoldTicks)
                         {
-                            /* 冻结上一拍 TrackPID（不积分、不清状态） */
-                            float d = TrackPID.Out * TRACK_DIFF_SIGN;
+                            /* 冻结上一拍平滑后的差速（不积分、不清状态） */
+                            float d = s_trackDiffCmd;
                             float outMax = s_trackOutMax;
                             if (d >  outMax) { d =  outMax; }
                             if (d < -outMax) { d = -outMax; }
@@ -1153,6 +1203,7 @@ void Control_Loop(void)
                         else
                         {
                             PID_Init(&TrackPID);             /* 清 PID 状态，避免长时间丢线后带着旧积分/微分冲击 */
+                            s_trackDiffCmd = 0.0f;
                             DifPWM = s_steerPWM;
                         }
 
@@ -1164,6 +1215,54 @@ void Control_Loop(void)
                                 s_trackLostStopDone = 1;
                             }
                         }
+                    }
+                }
+
+                /* v2.8.13：黑线偏离正下方（|偏差| > TRACK_TURN_ERR_START）时临时放宽速度目标，
+                   偏差达到 TRACK_TURN_ERR_END 时目标降为 0（慢速原地转）；回正后再慢慢恢复到 0.5。
+                   这里只改目标比例，不改 SpeedPID 参数，也不改直立环；丢线时同样收油等待重找线。 */
+                {
+                    float desired = 1.0f;
+                    if (!moving)
+                    {
+                        s_trackSpeedScale = 1.0f;      /* 未行驶时直接复位，不影响下一次起步 */
+                    }
+                    else
+                    {
+                        if (mask == 0u)
+                        {
+                            desired = 0.0f;
+                        }
+                        else
+                        {
+                            float ae = fabsf(TrackPID.Actual);
+                            if (ae <= TRACK_TURN_ERR_START)
+                            {
+                                desired = 1.0f;
+                            }
+                            else if (ae >= TRACK_TURN_ERR_END)
+                            {
+                                desired = 0.0f;
+                            }
+                            else
+                            {
+                                desired = 1.0f - (ae - TRACK_TURN_ERR_START) /
+                                                 (TRACK_TURN_ERR_END - TRACK_TURN_ERR_START);
+                            }
+                        }
+
+                        if (desired < s_trackSpeedScale)
+                        {
+                            s_trackSpeedScale -= TRACK_TURN_SCALE_DOWN;
+                            if (s_trackSpeedScale < desired) { s_trackSpeedScale = desired; }
+                        }
+                        else if (desired > s_trackSpeedScale)
+                        {
+                            s_trackSpeedScale += TRACK_TURN_SCALE_UP;
+                            if (s_trackSpeedScale > desired) { s_trackSpeedScale = desired; }
+                        }
+                        if (s_trackSpeedScale < 0.0f) { s_trackSpeedScale = 0.0f; }
+                        if (s_trackSpeedScale > 1.0f) { s_trackSpeedScale = 1.0f; }
                     }
                 }
             }

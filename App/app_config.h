@@ -68,21 +68,48 @@
 #define ANGLE_INT_MAX         600.0f
 #define ANGLE_INT_MIN        (-600.0f)
 
-/* ===================== 速度环 PID ===================== */
-#define SPEED_KP              2.0f   // v1.9：回到v1.5定稿值（站立最稳）
-#define SPEED_KI              0.0f   // v1.9：泄漏积分实验否决（v1.8仍振荡+单边漂移）——根因指向卡滞轮机械不对称，积分清零
+/* ===================== 常规速度环（站立 / 手动 go / 转弯 / 循迹；v2.8.7 稳定版）=====================
+   v2.8.8 曾把整套速度环（包括站立）改成强滤波 PI + ±4° 输出 + 2s 起步预热；
+   实车反馈“站不稳、走着也容易倒”。v2.8.9 回退：常规站立/手动模式完全恢复
+   v2.8.7 已验证稳定的“纯 P + 超速分段刹车 + 前进起步助推”，不改角度环/直立姿态控制。
+   v2.8.12 起循迹前进也与手动 go 共用本速度环；v2.8.13 只在转弯时按偏差把速度“目标”临时放宽，环路本身不变。 */
+#define SPEED_KP              2.0f   // v1.9/v2.8.7：常规环比例（站立最稳）
+#define SPEED_KI              0.0f   // 常规环不打积分；配平由慢速 trim 负责
 #define SPEED_KD              0.0f
-#define SPEED_OUT_MAX         6.0f   // 2026-12-22 4→6：提升抗推恢复力（a=g·tan6°≈1.03m/s²），Ki 已压低不会猛冲
+#define SPEED_OUT_MAX         6.0f   // 常规环输出限幅（度）
 #define SPEED_OUT_MIN        (-6.0f)
-#define SPEED_INT_MAX         20.0f  // v1.8：配合泄漏积分收紧（Ki0.1×20=2°上限）
+#define SPEED_INT_MAX         20.0f
 #define SPEED_INT_MIN        (-20.0f)
-#define SPEED_INT_LEAK        0.9f   // 积分泄漏系数（Ki=0时不起作用，保留待用）
-#define SPEED_BRAKE_DB        0.3f   // v2.0 分段刹车死区：速度误差≤0.3转/s 时刹车不插手（站立区安静）
+#define SPEED_INT_LEAK        0.9f   // 积分泄漏系数（Ki=0 时不起作用）
+#define SPEED_BRAKE_DB        0.3f   // v2.0 分段刹车死区：误差≤0.3转/s 时刹车不插手（站立区安静）
 #define SPEED_BRAKE_KP        3.0f   // v2.1 4→3：配合平滑判定，点头更柔和
-#define SPEED_TARGET_RAMP     0.05f  // 目标速度斜坡：每50ms最多变化0.05转/s（=1转/s²加速度指令）
-#define SPEED_STOP_RAMP       0.05f  // 受控停车斜坡：命令为0时每50ms最多降0.05转/s（1转/s²）
-                                      // 与物理组仿真一致；保留斜坡，不直接清 Target 造成急刹
+#define SPEED_TARGET_RAMP     0.05f  // 目标速度斜坡：每50ms最多变化0.05转/s（=1转/s²）
+#define SPEED_STOP_RAMP       0.05f  // 受控停车斜坡：命令为0时每50ms最多降0.05转/s
 #define SPEED_CMD_MAX         3.0f   // 遥控速度指令通用上限（转/秒）；循迹模式下另受 TRACK_SPEED_MAX 限制
+/* 前进起步助推（v2.4）：配合常规环使用，只作用于手动指令的 0→正 起步 */
+#define SPEED_START_KICK_DEG        1.5f   // 起步附加倾角（度）
+#define SPEED_START_KICK_DONE       0.15f  // 平滑速度超过此值认为已起步（转/秒）
+#define SPEED_START_KICK_TIMEOUT    20     // 最长助推拍数（50ms/拍 → 1.0s）
+
+/* ===================== 循迹直行匀速环（v2.8.12 起已停用，宏保留供旧仿真脚本读取）=====================
+   已确认手动 [go,0.5] 好用：v2.8.12 起 [line,1] 自动前进与手动 go,0.5 完全共用上方 SPEED_* 常规速度环，
+   固件中不再引用任何 TRKSPD_* 宏；下面数值仅保留给 speed_sim.py 的旧算法对照读取，不代表当前固件行为。
+#define TRKSPD_KP               2.0f
+#define TRKSPD_KI               0.04f
+#define TRKSPD_EMA_NEW          0.50f
+#define TRKSPD_INT_WARMUP_TICKS 40u
+#define TRKSPD_OUT_MAX          4.0f
+#define TRKSPD_OUT_MIN         (-4.0f)
+#define TRKSPD_INT_MAX          10.0f
+#define TRKSPD_INT_MIN         (-10.0f)
+#define TRKSPD_INT_LEAK         0.98f
+#define TRKSPD_INT_DB           0.02f
+#define TRKSPD_INT_RATE         0.15f
+#define TRKSPD_ANGLE_SLEW       0.20f
+#define TRKSPD_TARGET_RAMP      0.04f
+#define TRKSPD_STOP_RAMP        0.05f
+#define TRKSPD_BRAKE_DB         0.30f
+#define TRKSPD_BRAKE_KP         3.0f
 
 /* ===================== 重心/配平慢速自整定（v2.6） =====================
    固定零点/固定 offset 对重心变化无适应：纯 P 速度环必须靠稳态速度误差换取配平角，
@@ -91,23 +118,15 @@
    不恢复旧 SPEED_KI（历史 0.1 泄漏积分曾极限环），它是独立、限幅、慢速的配平补偿。
    安全：默认关闭（v2.6：未实车验证前保持原手感）；[trim,1] 开启，
    [trim,0] 关闭学习并在运行中缓慢回零；停机时立即清零；重新示教零点也会清零。 */
-#define SPEED_TRIM_ENABLE      0       // v2.6 默认关闭，上车先保持 v2.4/v2.5 站立手感；
-                                      // 需要用时蓝牙发 [trim,1] 或改这里为 1（实车验证后再考虑默认开）
+#define SPEED_TRIM_ENABLE      1       // v2.8.9：用户要求 trim 默认自动开启（上电即学习；蓝牙 [trim,0] 仍可关闭）
 #define SPEED_TRIM_KI          0.05f   // deg / (rev/s) / 50ms 更新
 #define SPEED_TRIM_RATE        0.015f  // 每 50ms 最多变化 0.015°（=0.3°/s，很慢）
 #define SPEED_TRIM_MAX         2.5f    // 偏置限幅（度），覆盖 ±1~2° 重心偏置并留余量
 #define SPEED_TRIM_DEADBAND    0.08f   // 速度误差死区（rev/s），小抖动不学
 #define SPEED_TRIM_E_MAX       1.0f    // 误差超过此值（大瞬态）不学
-#define SPEED_TRIM_OUT_GUARD   5.7f    // 速度环输出接近 ±6° 饱和时不学（抗饱和）
+#define SPEED_TRIM_OUT_GUARD   5.7f    // 常规速度环输出 ±6° 饱和前不学（v2.8.7 恢复）
 #define SPEED_TRIM_ANGLE_MAX   15.0f   // 车身倾角超过此值（可能正在倒）不学
 #define SPEED_TRIM_ZERO_RATE   0.05f   // 关闭自整定时每 50ms 最多回零 0.05°（1°/s），避免阶跃带倒
-
-/* 前进起步助推（v2.4）：静摩擦/电机死区偶尔让起步时 1~2° 的倾角指令不够，
-   表现为原地平衡不滚、手推一下才开始匀速走。收到 go 的瞬间额外加一份前倾角，
-   速度一起来（>DONE）或超时（1s）就撤掉，只作用于前进方向，站立/匀速不受影响 */
-#define SPEED_START_KICK_DEG        1.5f   // 起步附加倾角（度）
-#define SPEED_START_KICK_DONE       0.15f  // 平滑速度超过此值认为已起步（转/秒）
-#define SPEED_START_KICK_TIMEOUT    20     // 最长助推拍数（50ms/拍 → 1.0s）
 
 /* ===================== 转向/循迹环（差速）===================== */
 /* 用循迹偏差算差速；这里是"循迹纠偏"的小增益环。
@@ -119,22 +138,39 @@
      TRACK_KP 14~18（首测 16）、TRACK_KD 4~8（首测 4）、速度 0.8~1.0 转/秒（首测 0.8）
    速度 >=1.2 转/秒鲁棒性显著下降；1.0 转/秒要求 Kd>=4，因此默认就带一点阻尼。
    实车可蓝牙 [slider,TrackKp,x] / [slider,TrackKd,x] / [slider,TrackSpeedMax,x] 在线微调。 */
-#define TRACK_KP              16.0f   // v2.8：仿真推荐区间 14~18，首测 16
+/* v2.8.11：实车反馈“开循迹后微调找线会明显提速”，根因是 TRACK_KP=21 太猛 + 旧 pivot
+   把外侧轮额外补到 2*AvePWM+rev（超出平均速度，非线性下平均前进速度变大）。
+   v2.8.13：外层方向混控改为“外侧不补、内侧减速/反转”（TRACK_BRAKE_STEER_ENABLE=1，默认开启）；
+   速度环/直立环仍是与手动 go 完全相同的那套，只在黑线偏离正下方（|偏差| > TRACK_TURN_ERR_START）
+   时把速度目标逐步降到 0，让车先慢下来原地转，回正后再按原速度斜坡慢慢加速回 0.5。
+   参数全部可在 app_config.h 调，TrackKp/TrackKd/TrackOutMax 仍可蓝牙 slider 在线改。 */
+#define TRACK_KP              12.0f   // v2.8.11：21→12，直道微调不再一下打满差速
 #define TRACK_KI              0.0f    // 位置环不加积分：弯道上会滞后 + 出弯超调
-#define TRACK_KD              4.0f    // v2.8：仿真推荐区间 4~8，首测 4（超前校正/阻尼，补偿 100ms 周期滞后）
-#define TRACK_OUT_MAX         50.0f   // 差速修正量限幅（仿真保持 50；可用 [slider,TrackOutMax,x] 改 20~80）
-#define TRACK_OUT_MIN        (-50.0f)
+#define TRACK_KD              2.0f    // v2.8.11：4→2，减小传感器跳变时的差速尖峰
+#define TRACK_OUT_MAX         40.0f   // v2.8.13：32→40，对齐手动 [turn,±40] 原地转的差速量级；目标降到0时闭环平衡约两侧 ±20 PWM
+#define TRACK_OUT_MIN        (-40.0f)
+#define TRACK_DIFF_SLEW       6.0f    // v2.8.11：循迹差速每 100ms 最多变化 6 PWM（平滑找线）
+#define TRACK_BRAKE_STEER_ENABLE 1    // v2.8.13：1=循迹时外侧不补、内侧减速/反转（默认开）；0=回退对称差速混控
+#define TRACK_TURN_ERR_START  0.25f   // |偏差|≤此值视为线在正下方，速度目标不降（偏差范围约 0~2）
+#define TRACK_TURN_ERR_END    1.00f   // |偏差|≥此值（中心传感器已丢、只剩偏侧传感器）速度目标降到 0，慢速原地转
+#define TRACK_TURN_SCALE_DOWN 0.40f   // 转弯降速比例每 100ms 最多下降 0.40（较快收油，约 0.25s 到 0）
+#define TRACK_TURN_SCALE_UP   0.10f   // 回正后速度比例每 100ms 最多回升 0.10（约 1s 恢复到 0.5，再叠加速度目标斜坡慢加速）
+/* 旧 pivot 补力已取消（保留宏名仅作历史参考，不再使用） */
+#define TRACK_PIVOT_START     30.0f
+#define TRACK_PIVOT_REVERSE   25.0f
 #define TRACK_INT_MAX         20.0f
 #define TRACK_INT_MIN        (-20.0f)
 #define TRACK_SPEED_MAX       1.05f   // v2.8.4：0.8→1.05 转/秒（约 +1/3，约 0.21m/s），正常循迹稍快
 #define TRACK_SPEED_MAX_LIMIT 1.30f   // v2.8.4：循迹速度上限的运行时安全上限（原 1.0 会限制提速；仿真 >=1.2 余量变窄，慎调）
 #define TRACK_SPEED_MAX_MIN   0.2f    // v2.8：运行时最低速度上限
-#define TRACK_AUTO_SPEED      0.6f    // v2.8.6：[line,1] 自动循迹速度（转/秒）；仅 K1 运动模式下接受
+#define TRACK_AUTO_SPEED      0.5f    // v2.8.7：自动循迹速度 0.6→0.5 转/秒；仅 K1 运动模式下接受
 #define TRACK_LOST_STOP_TICKS 3       // v2.8：循迹模式连续丢线 3×100ms=300ms → Control_StopMove() 受控停车
 #define TRACK_LOST_HOLD_TICKS 1       // v2.8：丢线首拍(100ms)保持上一拍舵量，桥接传感器瞬时盲区/抖动；0=立即撤舵
 #define TRACK_SAMPLE_PERIOD_MS 20     // v2.7：主循环灰度采样周期（约 28ms/次含 I2C 耗时）
 
-/* 差速方向：control.c 里 LeftPWM=Ave+DifPWM/2，RightPWM=Ave-DifPWM/2。
+/* 差速方向：非循迹/关闭 BRAKE_STEER 时 LeftPWM=Ave+DifPWM/2，RightPWM=Ave-DifPWM/2；
+   v2.8.13 循迹开启且 TRACK_BRAKE_STEER_ENABLE=1 时：Dif>0 → Left=Ave, Right=Ave-Dif；
+   Dif<0 → Left=Ave+Dif, Right=Ave（外侧不补，内侧减速/反转，左右差速幅值仍为 |Dif|）。
    v2.7 按符号链推导曾取 -1；v2.8 实车验证发现方向反了：
      车在线右侧时本应左转，原来反而右转（向黑线外侧跑），另一侧同理。
    实车实测把符号取反即可：改为 (+1)。若以后重新安装灰度排/电机线，需再用低速确认。 */
