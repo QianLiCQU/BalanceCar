@@ -507,8 +507,9 @@ static uint8_t BT_SetSlider(const char *name, float v)
   }
   if (!strcmp(name, "TrackHold"))
   {
-    /* v2.8：丢线首拍保持舵量的拍数（0=立即撤舵，1~2 桥接瞬时盲区） */
-    if (v < 0.0f || v > 2.0f) { return 0; }
+    /* v2.8.17：蓝牙 TrackHold 单位为100ms；编译默认 TRACK_LOST_HOLD_MS=250ms（50ms粒度），
+       滑块范围 0~10 对应 0~1000ms */
+    if (v < 0.0f || v > 10.0f) { return 0; }
     Control_SetTrackLostHoldTicks((uint8_t)(v + 0.5f));  return 1;
   }
   if (!strcmp(name, "Offset"))

@@ -80,6 +80,6 @@ uint8_t Control_GetTrackEnabled(void);      // 当前是否启用循迹
 void    Control_SetTrackSpeedMax(float v);      // 循迹模式速度上限（0.2~1.0 转/秒）
 float   Control_GetTrackSpeedMax(void);
 void    Control_SetTrackOutMax(float v);        // 差速限幅（20~80）
-void    Control_SetTrackLostHoldTicks(uint8_t n); // 丢线保持拍数（0~2，每拍100ms）
+void    Control_SetTrackLostHoldTicks(uint8_t n); // 丢线保持时间（0~10，每单位100ms；默认由 TRACK_LOST_HOLD_MS=250ms 控制）
 
 #endif

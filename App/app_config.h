@@ -150,6 +150,8 @@
 #define TRACK_OUT_MAX         40.0f   // v2.8.13：32→40，对齐手动 [turn,±40] 原地转的差速量级；目标降到0时闭环平衡约两侧 ±20 PWM
 #define TRACK_OUT_MIN        (-40.0f)
 #define TRACK_DIFF_SLEW       6.0f    // v2.8.11：循迹差速每 100ms 最多变化 6 PWM（平滑找线）
+#define TRACK_STEER_OFFSET    3.0f    // v2.8.15：非零偏差时差速附加偏置 +3 PWM：中心过渡 6→9，偏左/右一路 12→15
+#define TRACK_STEER_OFFSET_MIN_ERR 0.05f // 偏差绝对值超过此值才加偏置，正中心(e=0)保持差速0
 #define TRACK_BRAKE_STEER_ENABLE 1    // v2.8.13：1=循迹时外侧不补、内侧减速/反转（默认开）；0=回退对称差速混控
 #define TRACK_TURN_ERR_START  0.25f   // |偏差|≤此值视为线在正下方，速度目标不降（偏差范围约 0~2）
 #define TRACK_TURN_ERR_END    1.00f   // |偏差|≥此值（中心传感器已丢、只剩偏侧传感器）速度目标降到 0，慢速原地转
@@ -164,8 +166,12 @@
 #define TRACK_SPEED_MAX_LIMIT 1.30f   // v2.8.4：循迹速度上限的运行时安全上限（原 1.0 会限制提速；仿真 >=1.2 余量变窄，慎调）
 #define TRACK_SPEED_MAX_MIN   0.2f    // v2.8：运行时最低速度上限
 #define TRACK_AUTO_SPEED      0.5f    // v2.8.7：自动循迹速度 0.6→0.5 转/秒；仅 K1 运动模式下接受
-#define TRACK_LOST_STOP_TICKS 3       // v2.8：循迹模式连续丢线 3×100ms=300ms → Control_StopMove() 受控停车
-#define TRACK_LOST_HOLD_TICKS 1       // v2.8：丢线首拍(100ms)保持上一拍舵量，桥接传感器瞬时盲区/抖动；0=立即撤舵
+#define TRACK_PERSISTENT_ENABLE 1     // v2.8.14：1=开启循迹后一直保持循迹模式（丢线不自动停车/不因顶点任务完成而退出）；0=旧版行为
+#define TRACK_LOST_STOP_TICKS 3       // v2.8.14 已停用：丢线不再自动 Control_StopMove/退出循迹，仅保留历史宏
+#define TRACK_LOST_HOLD_MS    250u    // v2.8.17：丢线保持上一拍舵量 250ms 后再进入原地慢转搜索（50ms控制分支计时，支持50ms粒度；0=立即搜索）
+#define TRACK_LOST_DIR_ERR      0.25f // 丢线前记住的偏差方向阈值：|偏差|≥此值记住该找线方向，≤此值认为原本走直
+#define TRACK_LOST_SEARCH_DIFF 40.0f  // 丢线后朝最后见到黑线的方向原地慢转搜索（PWM 差速量；目标0时约两侧 ±20，同手动 turn±40）
+#define TRACK_LOST_STRAIGHT_SCALE 0.15f // 原本走直时丢线（如断线小间隙）：以 0.5×0.15=0.075 转/秒慢爬直行等待重新压线
 #define TRACK_SAMPLE_PERIOD_MS 20     // v2.7：主循环灰度采样周期（约 28ms/次含 I2C 耗时）
 
 /* 差速方向：非循迹/关闭 BRAKE_STEER 时 LeftPWM=Ave+DifPWM/2，RightPWM=Ave-DifPWM/2；

@@ -78,13 +78,15 @@ static uint8_t          s_trimSettle = 0;  /* v2.6：零速目标+实际目标�
 /* v2.7 循迹模式状态（默认关；请求位由 100ms 分支统一处理） */
 static volatile uint8_t s_trackEnabled = TRACK_ENABLE_DEFAULT;
 static volatile uint8_t s_trackReq = 0;    /* 0=无 1=开启 2=关闭 */
-static uint8_t          s_trackLostTicks = 0;
-static volatile uint8_t s_trackLostStopDone = 0;
+static uint16_t         s_trackLostMs = 0;      /* v2.8.17：丢线持续时间（50ms分支累加） */
+static uint8_t          s_trackLostSearching = 0; /* v2.8.17：已经在丢线搜索状态 */
+static uint8_t          s_trackLostStopDone = 0;
 static volatile float   s_trackSpeedMax = TRACK_SPEED_MAX;          /* v2.8：运行时速度上限 */
 static volatile float   s_trackOutMax = TRACK_OUT_MAX;             /* v2.8：运行时差速限幅 */
-static volatile uint8_t s_trackLostHoldTicks = TRACK_LOST_HOLD_TICKS; /* v2.8：丢线保持拍数 */
+static volatile uint16_t s_trackLostHoldMs = TRACK_LOST_HOLD_MS;    /* v2.8.17：丢线保持时间(ms) */
 static float            s_trackDiffCmd = 0.0f;     /* v2.8.11：斜率平滑后的循迹差速（PWM） */
 static float            s_trackSpeedScale = 1.0f;  /* v2.8.13：转弯时速度目标放宽比例 0~1（仅循迹时乘到 s_speedCmd 上） */
+static float            s_trackLostDir = 0.0f;     /* v2.8.14：丢线前最后有效的找线方向（±1），0=原本走直 */
 
 /* ---------------- 零点掉电保存（内部 Flash 双扇区 A/B 备份） ----------------
    v2.8.1：原实现只写扇区 11 且不检查 HAL 返回值，擦写失败时仍显示 ZERO OK，
@@ -349,8 +351,8 @@ void Control_SetTrackOutMax(float v)
 
 void Control_SetTrackLostHoldTicks(uint8_t n)
 {
-    if (n > 2) { n = 2; }               /* 最多保持 2×100ms；停车阈值仍是 3 拍 */
-    s_trackLostHoldTicks = n;
+    if (n > 10) { n = 10; }             /* 蓝牙 TrackHold 单位仍为100ms；默认值来自 TRACK_LOST_HOLD_MS */
+    s_trackLostHoldMs = (uint16_t)n * 100u;
 }
 
 /** 遥控：设定速度指令（转/秒），正=前进 负=后退，自动限幅 ±3。
@@ -585,7 +587,7 @@ void Control_Init(void)
     TrackPID.Kp = TRACK_KP;  TrackPID.Ki = TRACK_KI;  TrackPID.Kd = TRACK_KD;
     s_trackSpeedMax = TRACK_SPEED_MAX;
     s_trackOutMax = TRACK_OUT_MAX;
-    s_trackLostHoldTicks = TRACK_LOST_HOLD_TICKS;
+    s_trackLostHoldMs = TRACK_LOST_HOLD_MS;
     TrackPID.OutMax = s_trackOutMax;  TrackPID.OutMin = -s_trackOutMax;  TrackPID.OutOffset = 0;
     TrackPID.ErrorIntMax = TRACK_INT_MAX;  TrackPID.ErrorIntMin = TRACK_INT_MIN;
     TrackPID.IntLeak = 1.0f;              /* 循迹环保持普通积分 */
@@ -604,7 +606,7 @@ void Control_Init(void)
     s_trimSettle = 0;
     s_trackEnabled = TRACK_ENABLE_DEFAULT;
     s_trackReq = 0;
-    s_trackLostTicks = 0;
+    s_trackLostMs = 0;  s_trackLostSearching = 0;
     s_trackLostStopDone = 0;
     s_trackDiffCmd = 0.0f;
     RunFlag = 0;  CarState = CAR_IDLE;
@@ -615,7 +617,7 @@ void Control_Start(void)
     if (ImuInitFailFlag) { return; }    /* v2.6：开机 MPU 初始化/标定失败时禁止启动，复位后再试 */
     s_stopMoveReq = 0;
     s_trimSettle = 0;
-    s_trackLostTicks = 0;
+    s_trackLostMs = 0;  s_trackLostSearching = 0;
     s_trackLostStopDone = 0;
     PID_Init(&AnglePID);  PID_Init(&SpeedPID);  PID_Init(&TrackPID);
     Odometer = 0;  Yaw = 0;  VertexCount = 0;  FallFlag = 0;
@@ -625,8 +627,8 @@ void Control_Start(void)
     /* v2.8.6：K1 启动只进入站立运动模式，不再记忆/自动恢复循迹或前进指令；
        必须启动后再发 [line,1] 才开始循迹前进 */
     s_trackEnabled = 0;  s_trackReq = 0;
-    s_trackLostTicks = 0;  s_trackLostStopDone = 0;
-    s_trackDiffCmd = 0.0f;  s_trackSpeedScale = 1.0f;
+    s_trackLostMs = 0;  s_trackLostSearching = 0;  s_trackLostStopDone = 0;
+    s_trackDiffCmd = 0.0f;  s_trackSpeedScale = 1.0f;  s_trackLostDir = 0.0f;
     TrackPID.Out = 0.0f;
     /* v2.5：重新启动时清 IMU 故障/噪声计数，让修好/重新固定后的传感器可重新学习；
        若仍然读失败，50ms 后会再次触发硬停。 */
@@ -645,9 +647,9 @@ void Control_Stop(void)
     if (CarState != CAR_DONE) { CarState = CAR_IDLE; }
     s_stopMoveReq = 0;
     s_trimSettle = 0;
-    s_trackLostTicks = 0;
+    s_trackLostMs = 0;  s_trackLostSearching = 0;
     s_trackLostStopDone = 0;
-    s_trackDiffCmd = 0.0f;  s_trackSpeedScale = 1.0f;
+    s_trackDiffCmd = 0.0f;  s_trackSpeedScale = 1.0f;  s_trackLostDir = 0.0f;
     s_speedCmd = 0.0f;  s_steerPWM = 0;
     /* v2.8.6：关闭 K1 停止后不记忆任何运动指令（含循迹模式），下次启动须重新发 [line,1] */
     s_trackEnabled = 0;  s_trackReq = 0;
@@ -815,9 +817,14 @@ static void StateMachine_Update(void)
 
         if (VertexCount >= TaskVertexTarget(TaskID))
         {
-            CarState = CAR_DONE;
-            Control_Stop();                    // 到达终点：停车
-            return;
+            /* v2.8.14：循迹持续模式下，到达任务顶点只计数/提示，不自动 Control_Stop() 退出循迹；
+               非循迹任务模式仍按原逻辑完成停车。 */
+            if (!TRACK_PERSISTENT_ENABLE || !s_trackEnabled)
+            {
+                CarState = CAR_DONE;
+                Control_Stop();                // 到达终点：停车
+                return;
+            }
         }
         CarState = CAR_RUN;                    // 继续下一段
     }
@@ -1066,6 +1073,63 @@ void Control_Loop(void)
                HAL_Delay 依赖 SysTick，中断里等不到滴答会永久卡死（2026-12-08 实测：
                按 K1 后 RunFlag=1 走到这里，整机冻结）。 */
 
+            /* v2.8.17：丢线保持/搜索放在 50ms 速度分支，保证 250ms 保持可按 50ms 粒度计时。
+               压线或静止时只复位丢线计时，不改正常循迹差速（由100ms循迹环负责）。 */
+            if (s_trackEnabled)
+            {
+                uint8_t lostMask = Tracking_IsOnline() ? Tracking_GetMask() : 0u;
+                uint8_t lostMoving = (fabsf(s_speedCmd) > 0.05f ||
+                                      fabsf(SpeedPID.Target) > 0.05f ||
+                                      fabsf(AveSpeed) > 0.10f) ? 1u : 0u;
+                if (lostMask == 0u && lostMoving)
+                {
+                    float outMax = s_trackOutMax;
+                    float d;
+                    if (s_trackLostMs < 60000u) { s_trackLostMs += 50u; }
+
+                    if (s_trackLostMs <= s_trackLostHoldMs)
+                    {
+                        /* 保持丢线前平滑后的差速，不积分、不清 PID 状态 */
+                        d = s_trackDiffCmd;
+                    }
+                    else
+                    {
+                        /* 保持时间到：朝最后见到黑线的方向原地慢转搜索；
+                           50ms 最大变化 TRACK_DIFF_SLEW/2，等效原 6 PWM/100ms */
+                        float search, delta;
+                        float step = TRACK_DIFF_SLEW * 0.5f;
+                        if (!s_trackLostSearching)
+                        {
+                            PID_Init(&TrackPID);   /* 清 PID 状态，避免长时间丢线后带着旧微分冲击 */
+                            s_trackLostSearching = 1;
+                        }
+                        search = s_trackLostDir * TRACK_LOST_SEARCH_DIFF;
+                        if (search >  outMax) { search =  outMax; }
+                        if (search < -outMax) { search = -outMax; }
+                        delta = search - s_trackDiffCmd;
+                        if (delta >  step) { delta =  step; }
+                        if (delta < -step) { delta = -step; }
+                        s_trackDiffCmd += delta;
+                        d = s_trackDiffCmd;
+                    }
+
+                    d += (float)s_steerPWM;
+                    if (d >  outMax) { d =  outMax; }
+                    if (d < -outMax) { d = -outMax; }
+                    DifPWM = (int16_t)d;
+                }
+                else
+                {
+                    s_trackLostMs = 0;  s_trackLostSearching = 0;
+                    if (!lostMoving)
+                    {
+                        PID_Init(&TrackPID);
+                        s_trackDiffCmd = 0.0f;
+                        DifPWM = s_steerPWM;
+                    }
+                }
+            }
+
             /* 状态机 / 顶点 */
             StateMachine_Update();
         }
@@ -1082,10 +1146,11 @@ void Control_Loop(void)
             s_trackReq = 0;
             s_trackEnabled = 1;
             PID_Init(&TrackPID);
-            s_trackLostTicks = 0;
+            s_trackLostMs = 0;  s_trackLostSearching = 0;
             s_trackLostStopDone = 0;
             s_trackDiffCmd = 0.0f;
             s_trackSpeedScale = 1.0f;
+            s_trackLostDir = 0.0f;
             /* v2.8.6：开启循迹即自动前进 0.5 转/秒；只允许在 K1 已启动的运动模式下触发，
                停止状态不缓存请求，下次 K1 启动仍保持站立 */
             if (RunFlag)
@@ -1105,10 +1170,11 @@ void Control_Loop(void)
             s_trackReq = 0;
             s_trackEnabled = 0;
             PID_Init(&TrackPID);
-            s_trackLostTicks = 0;
+            s_trackLostMs = 0;  s_trackLostSearching = 0;
             s_trackLostStopDone = 0;
             s_trackDiffCmd = 0.0f;
             s_trackSpeedScale = 1.0f;
+            s_trackLostDir = 0.0f;
             DifPWM = s_steerPWM;        /* 关闭循迹：仅保留手动转向差速 */
             if (RunFlag) { Control_StopMove(); }   /* v2.8.5：退出循迹自动前进时受控停车，避免无循迹继续直冲 */
         }
@@ -1120,10 +1186,11 @@ void Control_Loop(void)
                 /* v2.7：循迹关闭时完全旁路，保持 v2.6 手动前进/后退/转弯行为 */
                 TrackPID.Out = 0.0f;
                 DifPWM = s_steerPWM;
-                s_trackLostTicks = 0;
+                s_trackLostMs = 0;  s_trackLostSearching = 0;
                 s_trackLostStopDone = 0;
                 s_trackDiffCmd = 0.0f;
                 s_trackSpeedScale = 1.0f;
+                s_trackLostDir = 0.0f;
             }
             else
             {
@@ -1137,7 +1204,7 @@ void Control_Loop(void)
                 if (mask != 0u && moving)
                 {
                     /* 至少一路压到黑线且处于行驶/减速状态：正常循迹差速 */
-                    s_trackLostTicks = 0;
+                    s_trackLostMs = 0;  s_trackLostSearching = 0;
                     s_trackLostStopDone = 0;
                     TrackPID.Actual = Tracking_GetError();
                     PID_Update(&TrackPID);
@@ -1146,6 +1213,13 @@ void Control_Loop(void)
                         float outMax = s_trackOutMax;
                         float target = TrackPID.Out * TRACK_DIFF_SIGN;
                         float delta, d;
+
+                        /* v2.8.15：非零偏差附加 +3 PWM 差速偏置（e=±0.5 时 6→9，e=±1 时 12→15），
+                           正中心偏差为0时不加，保持直行差速0 */
+                        if (fabsf(TrackPID.Actual) > TRACK_STEER_OFFSET_MIN_ERR)
+                        {
+                            target += (target >= 0.0f) ? TRACK_STEER_OFFSET : -TRACK_STEER_OFFSET;
+                        }
 
                         if (target >  outMax) { target =  outMax; }
                         if (target < -outMax) { target = -outMax; }
@@ -1161,6 +1235,15 @@ void Control_Loop(void)
                         if (d < -outMax) { d = -outMax; }
                         DifPWM = (int16_t)d;
                         /* v2.8.12：前进速度环与手动 go 相同；v2.8.13 仅在转弯偏差大时由下方比例临时放宽速度目标 */
+                        /* v2.8.14：记住最后有效的找线方向（与差速指令 target 同号，供丢线时朝该侧原地慢转搜索） */
+                        if (fabsf(TrackPID.Actual) >= TRACK_LOST_DIR_ERR)
+                        {
+                            s_trackLostDir = (target >= 0.0f) ? 1.0f : -1.0f;
+                        }
+                        else
+                        {
+                            s_trackLostDir = 0.0f;
+                        }
                     }
                 }
                 else if (mask != 0u)
@@ -1169,53 +1252,13 @@ void Control_Loop(void)
                     PID_Init(&TrackPID);
                     s_trackDiffCmd = 0.0f;
                     DifPWM = s_steerPWM;
-                    s_trackLostTicks = 0;
+                    s_trackLostMs = 0;  s_trackLostSearching = 0;
                     s_trackLostStopDone = 0;
                 }
                 else
                 {
-                    /* 丢线/模块离线：v2.8 前 s_trackLostHoldTicks 拍保持上一拍差速，桥接短盲区；
-                       超过保持拍立即撤掉循迹差速（只留手动转向），连续丢线达阈值后受控停车 */
-                    if (!moving)
-                    {
-                        PID_Init(&TrackPID);
-                        s_trackDiffCmd = 0.0f;
-                        DifPWM = s_steerPWM;
-                        s_trackLostTicks = 0;
-                        s_trackLostStopDone = 0;
-                    }
-                    else
-                    {
-                        if (s_trackLostTicks < 250) { s_trackLostTicks++; }
-
-                        if (s_trackLostTicks <= s_trackLostHoldTicks)
-                        {
-                            /* 冻结上一拍平滑后的差速（不积分、不清状态） */
-                            float d = s_trackDiffCmd;
-                            float outMax = s_trackOutMax;
-                            if (d >  outMax) { d =  outMax; }
-                            if (d < -outMax) { d = -outMax; }
-                            d += (float)s_steerPWM;
-                            if (d >  outMax) { d =  outMax; }
-                            if (d < -outMax) { d = -outMax; }
-                            DifPWM = (int16_t)d;
-                        }
-                        else
-                        {
-                            PID_Init(&TrackPID);             /* 清 PID 状态，避免长时间丢线后带着旧积分/微分冲击 */
-                            s_trackDiffCmd = 0.0f;
-                            DifPWM = s_steerPWM;
-                        }
-
-                        if (s_trackLostTicks >= TRACK_LOST_STOP_TICKS)
-                        {
-                            if (!s_trackLostStopDone)
-                            {
-                                Control_StopMove();          /* 只置受控停车请求，保持直立 */
-                                s_trackLostStopDone = 1;
-                            }
-                        }
-                    }
+                    /* v2.8.17：丢线保持/原地搜索已移到下方 50ms 分支处理（250ms保持需50ms粒度）；
+                       这里不再改写 DifPWM，避免100ms节拍覆盖搜索结果 */
                 }
 
                 /* v2.8.13：黑线偏离正下方（|偏差| > TRACK_TURN_ERR_START）时临时放宽速度目标，
@@ -1231,7 +1274,9 @@ void Control_Loop(void)
                     {
                         if (mask == 0u)
                         {
-                            desired = 0.0f;
+                            /* 丢线：知道黑线之前在哪一侧就目标降到0原地慢转搜索；
+                               原本就是直行丢线（断线小间隙）则保留很低的前进目标慢爬等待重新压线 */
+                            desired = (s_trackLostDir != 0.0f) ? 0.0f : TRACK_LOST_STRAIGHT_SCALE;
                         }
                         else
                         {
