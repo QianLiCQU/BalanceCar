@@ -88,6 +88,33 @@ static float            s_trackDiffCmd = 0.0f;     /* v2.8.11：斜率平滑后�
 static float            s_trackSpeedScale = 1.0f;  /* v2.8.13：转弯时速度目标放宽比例 0~1（仅循迹时乘到 s_speedCmd 上） */
 static float            s_trackLostDir = 0.0f;     /* v2.8.14：丢线前最后有效的找线方向（±1），0=原本走直 */
 
+/* v2.8.18：循迹回正后卡住/前后抖动检测——最近 TRACK_STUCK_WIN_N×50ms 滑动平均速度 + 小助推 */
+static float            s_speedAvgBuf[TRACK_STUCK_WIN_N];
+static uint8_t          s_speedAvgIdx = 0;
+static uint8_t          s_speedAvgCount = 0;
+static float            s_speedAvgSum = 0.0f;
+static float            s_speedAvg = 0.0f;
+static uint16_t         s_trackStuckMs = 0;
+static uint16_t         s_trackKickMs = 0;
+static uint16_t         s_trackKickGoodMs = 0;
+static uint16_t         s_trackKickCooldownMs = 0;
+static uint8_t          s_trackKickActive = 0;
+
+static void Track_ResetSpeedAvg(void)
+{
+    uint8_t i;
+    for (i = 0; i < TRACK_STUCK_WIN_N; i++) { s_speedAvgBuf[i] = 0.0f; }
+    s_speedAvgIdx = 0;
+    s_speedAvgCount = 0;
+    s_speedAvgSum = 0.0f;
+    s_speedAvg = 0.0f;
+    s_trackStuckMs = 0;
+    s_trackKickMs = 0;
+    s_trackKickGoodMs = 0;
+    s_trackKickCooldownMs = 0;
+    s_trackKickActive = 0;
+}
+
 /* ---------------- 零点掉电保存（内部 Flash 双扇区 A/B 备份） ----------------
    v2.8.1：原实现只写扇区 11 且不检查 HAL 返回值，擦写失败时仍显示 ZERO OK，
    断电后就像“记不住”。现在改为 A/B 两个扇区轮换 + 写后回读校验 + 失败自动重试：
@@ -608,6 +635,7 @@ void Control_Init(void)
     s_trackReq = 0;
     s_trackLostMs = 0;  s_trackLostSearching = 0;
     s_trackLostStopDone = 0;
+    Track_ResetSpeedAvg();
     s_trackDiffCmd = 0.0f;
     RunFlag = 0;  CarState = CAR_IDLE;
 }
@@ -629,6 +657,7 @@ void Control_Start(void)
     s_trackEnabled = 0;  s_trackReq = 0;
     s_trackLostMs = 0;  s_trackLostSearching = 0;  s_trackLostStopDone = 0;
     s_trackDiffCmd = 0.0f;  s_trackSpeedScale = 1.0f;  s_trackLostDir = 0.0f;
+    Track_ResetSpeedAvg();
     TrackPID.Out = 0.0f;
     /* v2.5：重新启动时清 IMU 故障/噪声计数，让修好/重新固定后的传感器可重新学习；
        若仍然读失败，50ms 后会再次触发硬停。 */
@@ -650,6 +679,7 @@ void Control_Stop(void)
     s_trackLostMs = 0;  s_trackLostSearching = 0;
     s_trackLostStopDone = 0;
     s_trackDiffCmd = 0.0f;  s_trackSpeedScale = 1.0f;  s_trackLostDir = 0.0f;
+    Track_ResetSpeedAvg();
     s_speedCmd = 0.0f;  s_steerPWM = 0;
     /* v2.8.6：关闭 K1 停止后不记忆任何运动指令（含循迹模式），下次启动须重新发 [line,1] */
     s_trackEnabled = 0;  s_trackReq = 0;
@@ -883,6 +913,7 @@ void Control_Loop(void)
             SpeedPID.Out = 0.0f;
             s_trackDiffCmd = 0.0f;
             DifPWM = 0;                      /* 清掉上一段转向差速 */
+            Track_ResetSpeedAvg();
         }
 
         /* v2.5：蓝牙 [trim,1/0] 请求在 ISR 里统一处理（见 Control_SetTrimEnable） */
@@ -931,6 +962,17 @@ void Control_Loop(void)
 
         if (RunFlag)
         {
+            /* v2.8.18：维护最近 TRACK_STUCK_WIN_N×50ms 的滑动平均速度（用于回正后卡住检测） */
+            {
+                s_speedAvgSum -= s_speedAvgBuf[s_speedAvgIdx];
+                s_speedAvgBuf[s_speedAvgIdx] = AveSpeed;
+                s_speedAvgSum += AveSpeed;
+                s_speedAvgIdx++;
+                if (s_speedAvgIdx >= TRACK_STUCK_WIN_N) { s_speedAvgIdx = 0; }
+                if (s_speedAvgCount < TRACK_STUCK_WIN_N) { s_speedAvgCount++; }
+                s_speedAvg = (s_speedAvgCount > 0) ? (s_speedAvgSum / (float)s_speedAvgCount) : 0.0f;
+            }
+
             /* v2.8.12：循迹自动前进（[line,1] 的 0.5 转/秒）与手动 [go,0.5] 完全共用
                同一套常规速度环代码：同样的 SPEED_* 参数、目标斜坡、分段刹车、起步助推和 trim。
                v2.8.13：仅在循迹开启时按黑线偏差把“速度目标”乘 s_trackSpeedScale（转弯放宽、回正慢慢恢复），
@@ -1020,6 +1062,82 @@ void Control_Loop(void)
                         SpeedPID.Out += SPEED_START_KICK_DEG;
                         if (SpeedPID.Out > SpeedPID.OutMax) { SpeedPID.Out = SpeedPID.OutMax; }
                         s_startKickTicks++;
+                    }
+                }
+
+                /* v2.8.18：回正后“卡住/前后抖动不前进”检测。
+                   条件：循迹开启、|偏差|≤0.25 且至少一路压线、速度目标已恢复到≥0.2、
+                   但最近400ms窗口平均速度|s_speedAvg|<0.06；连续满足400ms后给一次小前倾助推。
+                   v2.8.19：撤助推不再看瞬时 s_speedFilt，而是窗口平均速度连续>0满1s才撤
+                   （中途平均速度≤0则重新计时）；2000ms仅作安全超时。 */
+                if (!TRACK_STUCK_ENABLE || !s_trackEnabled)
+                {
+                    s_trackStuckMs = 0;
+                    s_trackKickMs = 0;
+                    s_trackKickGoodMs = 0;
+                    s_trackKickCooldownMs = 0;
+                    s_trackKickActive = 0;
+                }
+                else
+                {
+                    uint8_t stuckMask = Tracking_IsOnline() ? Tracking_GetMask() : 0u;
+                    uint8_t centered = (stuckMask != 0u &&
+                                        fabsf(Tracking_GetError()) <= TRACK_STUCK_CENTER_ERR) ? 1u : 0u;
+
+                    if (s_trackKickActive)
+                    {
+                        if (s_trackKickMs < 60000u) { s_trackKickMs += 50u; }
+                        if (s_speedAvg > 0.0f)
+                        {
+                            if (s_trackKickGoodMs < 60000u) { s_trackKickGoodMs += 50u; }
+                        }
+                        else
+                        {
+                            s_trackKickGoodMs = 0;
+                        }
+                        if (s_trackKickGoodMs >= TRACK_STUCK_KICK_GOOD_MS ||
+                            s_trackKickMs >= TRACK_STUCK_KICK_MAX_MS)
+                        {
+                            s_trackKickActive = 0;
+                            s_trackKickGoodMs = 0;
+                            s_trackKickCooldownMs = TRACK_STUCK_COOLDOWN_MS;
+                        }
+                    }
+                    else if (s_trackKickCooldownMs > 0u)
+                    {
+                        s_trackKickCooldownMs = (s_trackKickCooldownMs > 50u) ?
+                                                (uint16_t)(s_trackKickCooldownMs - 50u) : 0u;
+                    }
+
+                    if (s_trackKickActive)
+                    {
+                        s_trackStuckMs = 0;
+                    }
+                    else if (s_trackKickCooldownMs == 0u &&
+                             s_speedCmd > 0.05f &&
+                             SpeedPID.Target >= TRACK_STUCK_TARGET_MIN &&
+                             centered && !s_trackLostSearching &&
+                             fabsf(s_speedAvg) < TRACK_STUCK_AVG_MAX)
+                    {
+                        if (s_trackStuckMs < 60000u) { s_trackStuckMs += 50u; }
+                        if (s_trackStuckMs >= TRACK_STUCK_CONFIRM_MS)
+                        {
+                            s_trackStuckMs = 0;
+                            s_trackKickActive = 1;
+                            s_trackKickMs = 0;
+                            s_trackKickGoodMs = 0;
+                        }
+                    }
+                    else
+                    {
+                        s_trackStuckMs = 0;
+                    }
+
+                    if (s_trackKickActive)
+                    {
+                        SpeedPID.Out += TRACK_STUCK_KICK_DEG;
+                        if (SpeedPID.Out > SpeedPID.OutMax) { SpeedPID.Out = SpeedPID.OutMax; }
+                        if (SpeedPID.Out < SpeedPID.OutMin) { SpeedPID.Out = SpeedPID.OutMin; }
                     }
                 }
 

@@ -172,6 +172,16 @@
 #define TRACK_LOST_DIR_ERR      0.25f // 丢线前记住的偏差方向阈值：|偏差|≥此值记住该找线方向，≤此值认为原本走直
 #define TRACK_LOST_SEARCH_DIFF 40.0f  // 丢线后朝最后见到黑线的方向原地慢转搜索（PWM 差速量；目标0时约两侧 ±20，同手动 turn±40）
 #define TRACK_LOST_STRAIGHT_SCALE 0.15f // 原本走直时丢线（如断线小间隙）：以 0.5×0.15=0.075 转/秒慢爬直行等待重新压线
+#define TRACK_STUCK_ENABLE     1      // v2.8.18：回正后低速卡住/前后抖动检测与一次小助推（默认开）
+#define TRACK_STUCK_WIN_N      8      // 速度滑动平均窗口 8×50ms=400ms（可改 6~10 对应300~500ms）
+#define TRACK_STUCK_CENTER_ERR 0.25f  // 回正判定：|偏差|≤此值且至少有压线
+#define TRACK_STUCK_TARGET_MIN 0.20f  // 速度目标（SpeedPID.Target）恢复到≥0.20转/秒才参与判断，避免刚回正目标还低时误触发
+#define TRACK_STUCK_AVG_MAX    0.06f  // 窗口平均速度绝对值<0.06转/秒视为没有净前进（前后抖动正负抵消）
+#define TRACK_STUCK_CONFIRM_MS 400u   // 连续满足卡住条件400ms后触发一次助推
+#define TRACK_STUCK_KICK_DEG   1.0f   // 助推倾角（度）：1.0~1.5可调，只在检测到卡住时短时叠加
+#define TRACK_STUCK_KICK_GOOD_MS 1000u // v2.8.19：助推期间窗口平均速度连续>0满1s才撤助推（中途≤0则重新计时）
+#define TRACK_STUCK_KICK_MAX_MS 2000u // 单次助推安全超时2000ms（必须大于 GOOD_MS）
+#define TRACK_STUCK_COOLDOWN_MS 1500u // 助推结束后的冷却时间，防止抖动时频繁加力
 #define TRACK_SAMPLE_PERIOD_MS 20     // v2.7：主循环灰度采样周期（约 28ms/次含 I2C 耗时）
 
 /* 差速方向：非循迹/关闭 BRAKE_STEER 时 LeftPWM=Ave+DifPWM/2，RightPWM=Ave-DifPWM/2；
